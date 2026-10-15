@@ -1,0 +1,476 @@
+<title>MARL-GPU-Scheduler</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+/* Layout: lab instrument panel. Left rail picks one of three screens; each screen leads with
+   the question it answers, a strip of readouts, then charts. Data marks carry color; chrome stays quiet. */
+:root {
+  --page: #f6f6f3; --surface: #fcfcfb; --raised: #ffffff;
+  --ink: #0b0b0b; --ink-2: #52514e; --muted: #7d7b75;
+  --grid: #e5e4de; --axis: #c3c2b7; --ring: rgba(11,11,11,0.10);
+  --accent: #2a78d6; --accent-wash: rgba(42,120,214,0.10);
+  --good: #0ca30c; --good-ink: #006300; --bad: #d03b3b; --bad-ink: #a32222; --warn: #fab219;
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100; --s5: #e87ba4; --s6: #008300; --s7: #6250d6; --s8: #e34948;
+  --q0: #f0efec; --q1: #cde2fb; --q2: #9ec5f4; --q3: #6da7ec; --q4: #3987e5; --q5: #256abf; --q6: #184f95; --q7: #0d366b;
+  --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --page: #0f0f0e; --surface: #1a1a19; --raised: #212120;
+  --ink: #f0efec; --ink-2: #c3c2b7; --muted: #8f8d86;
+  --grid: #2c2c2a; --axis: #45453f; --ring: rgba(255,255,255,0.10);
+  --accent: #3987e5; --accent-wash: rgba(57,135,229,0.16);
+  --good: #0ca30c; --good-ink: #3fc23f; --bad: #e66767; --bad-ink: #f08a8a;
+  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; --s6: #008300; --s7: #9085e9; --s8: #e66767;
+  --q0: #262624; --q1: #0d366b; --q2: #104281; --q3: #184f95; --q4: #1c5cab; --q5: #2a78d6; --q6: #5598e7; --q7: #9ec5f4;
+  color-scheme: dark; } }
+:root[data-theme="dark"] {
+  --page: #0f0f0e; --surface: #1a1a19; --raised: #212120;
+  --ink: #f0efec; --ink-2: #c3c2b7; --muted: #8f8d86;
+  --grid: #2c2c2a; --axis: #45453f; --ring: rgba(255,255,255,0.10);
+  --accent: #3987e5; --accent-wash: rgba(57,135,229,0.16);
+  --good: #0ca30c; --good-ink: #3fc23f; --bad: #e66767; --bad-ink: #f08a8a;
+  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; --s6: #008300; --s7: #9085e9; --s8: #e66767;
+  --q0: #262624; --q1: #0d366b; --q2: #104281; --q3: #184f95; --q4: #1c5cab; --q5: #2a78d6; --q6: #5598e7; --q7: #9ec5f4;
+  color-scheme: dark; }
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { background: var(--page); color: var(--ink); font: 14px/1.5 var(--sans); }
+.app { display: grid; grid-template-columns: 232px minmax(0, 1fr); min-height: 100vh; }
+.rail { background: var(--surface); border-right: 1px solid var(--ring); padding: 20px 16px; display: flex; flex-direction: column; gap: 22px; position: sticky; top: env(safe-area-inset-top, 0px); height: 100vh; }
+.brand { display: flex; flex-direction: column; gap: 2px; }
+.brand b { font-weight: 600; font-size: 15px; letter-spacing: 0.01em; }
+.brand span { color: var(--muted); font-size: 12px; }
+.nav { display: flex; flex-direction: column; gap: 2px; }
+.nav a { display: flex; gap: 10px; align-items: baseline; padding: 8px 10px; border-radius: 6px; color: var(--ink-2); text-decoration: none; }
+.nav a:hover { background: var(--accent-wash); color: var(--ink); }
+.nav a[aria-current="page"] { background: var(--accent-wash); color: var(--ink); font-weight: 500; }
+.nav a code { font: 500 11px var(--mono); color: var(--muted); }
+.setup { margin-top: auto; font-size: 12px; color: var(--muted); display: grid; gap: 4px; }
+.setup dt { color: var(--ink-2); }
+.setup dd { margin: 0 0 6px; font-family: var(--mono); font-size: 11.5px; }
+main { padding-block: 28px 48px; padding-inline: 32px; min-width: 0; display: flex; flex-direction: column; gap: 20px; }
+.screen { display: flex; flex-direction: column; gap: 20px; }
+.head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 12px 24px; }
+.head h1 { margin: 0; font-size: 22px; font-weight: 600; text-wrap: balance; }
+.head p { margin: 4px 0 0; color: var(--ink-2); max-width: 70ch; }
+.eyebrow { font: 500 11px var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.segs { display: flex; flex-wrap: wrap; gap: 8px; }
+.seg { display: inline-flex; background: var(--surface); border: 1px solid var(--ring); border-radius: 8px; padding: 3px; gap: 2px; flex-wrap: wrap; }
+.seg button { font: 500 12.5px var(--sans); color: var(--ink-2); background: none; border: 0; border-radius: 6px; padding: 6px 11px; cursor: pointer; }
+.seg button:hover { color: var(--ink); background: var(--accent-wash); }
+.seg button[aria-pressed="true"] { background: var(--raised); color: var(--ink); box-shadow: 0 0 0 1px var(--ring), 0 1px 2px rgba(0,0,0,0.06); }
+button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+.tile { background: var(--surface); border: 1px solid var(--ring); border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.tile .k { font-size: 12px; color: var(--ink-2); }
+.tile .v { font-size: 26px; font-weight: 600; line-height: 1.1; }
+.tile .v small { font-size: 13px; font-weight: 500; color: var(--muted); margin-left: 2px; }
+.tile .d { font-size: 12px; color: var(--muted); }
+.delta { display: inline-flex; align-items: center; gap: 4px; font-weight: 500; }
+.delta.good { color: var(--good-ink); } .delta.bad { color: var(--bad-ink); }
+.grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.card { background: var(--surface); border: 1px solid var(--ring); border-radius: 10px; padding: 16px; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.card.span2 { grid-column: span 2; }
+.card h2 { margin: 0; font-size: 14px; font-weight: 600; }
+.card .sub { margin: -6px 0 0; font-size: 12px; color: var(--muted); }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--ink-2); }
+.legend i { display: inline-block; width: 14px; height: 2px; border-radius: 1px; vertical-align: middle; margin-right: 6px; }
+.legend i.dot { width: 8px; height: 8px; border-radius: 50%; }
+.chart { width: 100%; position: relative; }
+.chart svg { display: block; width: 100%; overflow: visible; }
+.chart text { fill: var(--muted); font: 11px var(--sans); font-variant-numeric: tabular-nums; }
+.chart .lbl { fill: var(--ink-2); font-weight: 500; }
+.chart .gridl { stroke: var(--grid); stroke-width: 1; }
+.chart .base { stroke: var(--axis); stroke-width: 1; }
+.chart .hair { stroke: var(--axis); stroke-width: 1; }
+.tablewrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+th { text-align: left; font-weight: 500; color: var(--muted); font-size: 11.5px; padding: 6px 10px; border-bottom: 1px solid var(--axis); white-space: nowrap; }
+td { padding: 7px 10px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+td.wrap { white-space: normal; min-width: 220px; max-width: 360px; color: var(--ink-2); }
+td.num, th.num { text-align: right; }
+tr.hl td { background: var(--accent-wash); }
+.sw { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 8px; vertical-align: middle; }
+.pill { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 500; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--ring); color: var(--ink-2); }
+.pill.good { color: var(--good-ink); } .pill.bad { color: var(--bad-ink); }
+.pill.warn { color: var(--ink); }
+.pill svg { width: 10px; height: 10px; }
+.note { font-size: 12.5px; color: var(--ink-2); background: var(--surface); border: 1px solid var(--ring); border-radius: 10px; padding: 12px 16px; max-width: 100%; }
+.note b { color: var(--ink); font-weight: 600; }
+.mono { font-family: var(--mono); font-size: 12px; }
+.tip { position: fixed; pointer-events: none; z-index: 10; background: var(--raised); color: var(--ink); border: 1px solid var(--ring); box-shadow: 0 4px 16px rgba(0,0,0,0.12); border-radius: 8px; padding: 8px 10px; font-size: 12px; min-width: 120px; max-width: 280px; }
+.tip .t { color: var(--muted); font-size: 11px; margin-bottom: 4px; }
+.tip .r { display: flex; justify-content: space-between; gap: 14px; }
+.tip .r span:first-child { color: var(--ink-2); }
+.tip .r span:last-child { font-variant-numeric: tabular-nums; font-weight: 500; }
+.compare { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.compare > div { display: flex; flex-direction: column; gap: 6px; }
+.bar-row { display: grid; grid-template-columns: 110px minmax(0, 1fr) 54px; align-items: center; gap: 8px; font-size: 12px; }
+.bar-row .track { height: 10px; background: var(--q0); border-radius: 0 4px 4px 0; position: relative; }
+.bar-row .fill { position: absolute; inset: 0 auto 0 0; border-radius: 0 4px 4px 0; }
+.bar-row .val { text-align: right; font-variant-numeric: tabular-nums; color: var(--ink-2); }
+@media (max-width: 1100px) { .grid3 { grid-template-columns: minmax(0, 1fr); } .grid2 { grid-template-columns: minmax(0, 1fr); } .card.span2 { grid-column: auto; } }
+@media (max-width: 760px) {
+  .app { grid-template-columns: minmax(0, 1fr); }
+  .rail { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--ring); padding-inline: 16px; }
+  .nav { flex-direction: row; flex-wrap: wrap; }
+  .setup { display: none; }
+  main { padding-inline: 16px; }
+  .compare { grid-template-columns: minmax(0, 1fr); }
+}
+/* Focus mode (#d2.light.d2-strip): one panel alone at a readable width, for report figures */
+body.focus .rail, body.focus .head { display: none; }
+body.focus .app { grid-template-columns: minmax(0, 1fr); }
+body.focus main { padding-block: 24px; padding-inline: 24px; max-width: 1180px; }
+body.focus .grid2 { grid-template-columns: minmax(0, 1fr); }
+body.focus .card.span2 { grid-column: auto; }
+body.focus [data-panel]:not(.focused) { display: none !important; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+<div class="app">
+  <aside class="rail">
+    <div class="brand"><b>MARL-GPU-Scheduler</b><span>Đề tài 064 · bảng điều khiển thí nghiệm</span></div>
+    <nav class="nav" aria-label="Màn hình">
+      <a href="#d1" data-screen="d1"><code>D1</code>Theo dõi huấn luyện</a>
+      <a href="#d2" data-screen="d2"><code>D2</code>So sánh baseline</a>
+      <a href="#d3" data-screen="d3"><code>D3</code>Chi tiết lần chạy</a>
+    </nav>
+    <dl class="setup" id="setup"></dl>
+  </aside>
+  <main>
+    <section class="screen" id="d1" aria-labelledby="d1h">
+      <div class="head">
+        <div><div class="eyebrow" id="d1h">D1 · Theo dõi huấn luyện</div></div>
+        <div class="seg" id="runSeg" role="group" aria-label="Chọn lần huấn luyện"></div>
+      </div>
+      <div class="tiles" id="d1tiles" data-panel="d1-tiles"></div>
+      <div class="grid2">
+        <div class="card span2" data-panel="d1-val"><h2>Score validation theo iteration</h2><p class="sub" id="d1sub"></p><div class="legend" id="d1leg"></div><div class="chart" id="chVal"></div></div>
+        <div class="card" data-panel="d1-train"><h2>Score lúc train</h2><p class="sub">Trung bình trượt 10 episode gần nhất, trên các lát cắt train ngẫu nhiên</p><div class="chart" id="chTrain"></div></div>
+        <div class="card" data-panel="d1-ent"><h2>Entropy của policy</h2><p class="sub">Trung bình trên mọi slot; giảm dần nghĩa là policy chắc chắn hơn</p><div class="chart" id="chEnt"></div></div>
+        <div class="card" data-panel="d1-pl"><h2>Policy loss</h2><p class="sub">Gồm cả BC-regularization khi có</p><div class="chart" id="chPl"></div></div>
+        <div class="card" data-panel="d1-vl"><h2>Value loss</h2><p class="sub">Huber loss của critic tập trung trên giá trị đã chuẩn hóa</p><div class="chart" id="chVl"></div></div>
+      </div>
+      <div class="card" data-panel="d1-runs"><h2>Tất cả lần huấn luyện</h2><div class="tablewrap"><table id="runTable"></table></div></div>
+    </section>
+
+    <section class="screen" id="d2" aria-labelledby="d2h" hidden>
+      <div class="head">
+        <div><div class="eyebrow" id="d2h">D2 · So sánh baseline</div></div>
+        <div class="segs"><div class="seg" id="scenSeg" role="group" aria-label="Chọn kịch bản workload"></div><div class="seg" id="loadSeg" role="group" aria-label="Chọn mức tải"></div></div>
+      </div>
+      <div class="tiles" id="d2tiles" data-panel="d2-tiles"></div>
+      <div class="grid2">
+        <div class="card span2" data-panel="d2-strip"><h2>Score từng lát cắt test</h2><p class="sub">Mỗi chấm là một lát cắt; vạch đứng là trung bình. Trục log vì các lát cắt chênh nhau hàng chục lần.</p><div class="chart" id="chStrip"></div></div>
+        <div class="card" data-panel="d2-load"><h2>Score theo mức tải</h2><p class="sub">Trung bình 20 lát cắt test</p><div class="legend" id="d2leg"></div><div class="chart" id="chLoad"></div></div>
+        <div class="card" data-panel="d2-valtest"><h2>Validation so với test</h2><p class="sub">Cùng checkpoint, cùng cách đo score</p><div id="valtest"></div></div>
+      </div>
+      <div class="card" data-panel="d2-table"><h2>Bảng kết quả</h2><p class="sub">Score: thời gian chờ trung bình có trọng số priority. p: kiểm định Wilcoxon theo cặp trên 20 lát cắt so với BestFit (hai phía). Thắng/thua: số lát cắt có score thấp/cao hơn BestFit.</p><div class="tablewrap"><table id="resTable"></table></div></div>
+    </section>
+
+    <section class="screen" id="d3" aria-labelledby="d3h" hidden>
+      <div class="head">
+        <div><div class="eyebrow" id="d3h">D3 · Chi tiết lần chạy</div></div>
+        <div class="segs"><div class="seg" id="scen3Seg" role="group" aria-label="Chọn kịch bản workload"></div><div class="seg" id="polSeg" role="group" aria-label="Chọn chính sách cho bản đồ nhiệt"></div></div>
+      </div>
+      <div class="tiles" id="d3tiles" data-panel="d3-tiles"></div>
+      <div class="grid2">
+        <div class="card span2" data-panel="d3-heat"><h2 id="heatTitle">Mức dùng SM của từng host theo thời gian</h2><p class="sub" id="heatSub"></p><div class="chart" id="chHeat"></div><div class="legend" id="heatLeg"></div></div>
+        <div class="card" data-panel="d3-queue"><h2>Độ dài hàng đợi</h2><p class="sub">Số job đang chờ tại mỗi window có quyết định</p><div class="legend" id="qLeg"></div><div class="chart" id="chQueue"></div></div>
+        <div class="card" data-panel="d3-util"><h2>GPU utilization</h2><p class="sub">Tỷ lệ SM đang được cấp phát, tại các window còn job chờ</p><div class="legend" id="uLeg"></div><div class="chart" id="chUtil"></div></div>
+        <div class="card" data-panel="d3-size"><div id="bySize"></div></div>
+        <div class="card" data-panel="d3-peak"><div class="tablewrap"><table id="peakTable"></table></div></div>
+      </div>
+    </section>
+  </main>
+</div>
+<div class="tip" id="tip" hidden></div>
+
+<script>
+const DATA = /*__DATA__*/null;
+const $ = (s, el = document) => el.querySelector(s);
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const NS = "http://www.w3.org/2000/svg";
+const fmt = (v, d = 0) => v == null || Number.isNaN(v) ? "–" : v.toLocaleString("vi-VN", { maximumFractionDigits: d, minimumFractionDigits: d });
+const pct = (v, d = 1) => (v > 0 ? "+" : "") + fmt(v * 100, d) + "%";
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+// Color follows the policy, never its rank
+// RandomValid, a reference without a hue of its own, stays neutral
+const COLOR = { ftbc_prio: "--s1", ftbc_mixed: "--s1", BestFit: "--s2", "WSJF-BestFit": "--s3", FCFS: "--s4", WorstFit: "--s5", bc_prio: "--s6", bc_mixed: "--s6", "SJF-BestFit": "--s7", "Priority-BestFit": "--s8", RandomValid: "--muted" };
+const RUNCOLOR = { ftbc_prio: "--s1", ftbc_mixed: "--s4" };
+// The MAPPO run of the results, and the heuristic compared with besides BestFit
+const SC = DATA.setup.scenarios, REF2 = DATA.setup.ref2;
+const mainOf = sc => SC[sc].main;
+const scenOpts = keys => keys.map(k => [k, SC[k].label]);
+const label = k => DATA.policies[k] || k;
+const ICON = {
+  up: '<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M5 1l4 5H6v3H4V6H1z" fill="currentColor"/></svg>',
+  down: '<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M5 9L1 4h3V1h2v3h3z" fill="currentColor"/></svg>',
+  warn: '<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M5 1l4.5 8h-9z" fill="currentColor"/></svg>',
+};
+
+/* ---------- tooltip ---------- */
+const tip = $("#tip");
+function showTip(e, title, rows) {
+  tip.innerHTML = `<div class="t">${esc(title)}</div>` + rows.map(([k, v, c]) =>
+    `<div class="r"><span>${c ? `<i class="sw" style="background:var(${c})"></i>` : ""}${esc(k)}</span><span>${esc(v)}</span></div>`).join("");
+  tip.hidden = false;
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  let x = e.clientX + 14, y = e.clientY + 14;
+  if (x + w > innerWidth - 8) x = e.clientX - w - 14;
+  if (y + h > innerHeight - 8) y = e.clientY - h - 14;
+  tip.style.left = x + "px"; tip.style.top = y + "px";
+}
+const hideTip = () => { tip.hidden = true; };
+
+/* ---------- svg helpers ---------- */
+function svgEl(tag, attrs = {}, parent) {
+  const el = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  if (parent) parent.appendChild(el);
+  return el;
+}
+function niceTicks(lo, hi, n = 5) {
+  const span = hi - lo || 1, step0 = span / n, mag = 10 ** Math.floor(Math.log10(step0));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => span / s <= n) || mag * 10;
+  const out = []; for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(10));
+  return out;
+}
+const compact = v => Math.abs(v) >= 1000 ? fmt(v / 1000, v % 1000 ? 1 : 0) + "K" : fmt(v, Math.abs(v) < 1 && v !== 0 ? 2 : 0);
+
+/* Line chart: series [{name, color, pts:[[x,y]], dots, width}], refs [{y, name, color}] */
+function lineChart(host, { series, refs = [], height = 220, xFmt = v => fmt(v), yFmt = compact, xTitle = "", yMin, yMax, tipTitle = x => xFmt(x), tipY = v => fmt(v, 0) }) {
+  host.innerHTML = "";
+  const W = Math.max(host.clientWidth, 280), H = height, m = { l: 46, r: refs.length ? 112 : 14, t: 10, b: xTitle ? 34 : 22 };
+  const all = series.flatMap(s => s.pts.filter(p => p[1] != null));
+  if (!all.length) { host.innerHTML = '<p class="sub">Chưa có dữ liệu.</p>'; return; }
+  const xs = all.map(p => p[0]), ys = all.map(p => p[1]).concat(refs.map(r => r.y));
+  const x0 = Math.min(...xs), x1 = Math.max(...xs);
+  let y0 = yMin ?? Math.min(0, ...ys), y1 = yMax ?? Math.max(...ys) * 1.08;
+  const yt = niceTicks(y0, y1); y0 = Math.min(y0, yt[0]); y1 = Math.max(y1, yt[yt.length - 1]);
+  const X = v => m.l + (x1 === x0 ? 0.5 : (v - x0) / (x1 - x0)) * (W - m.l - m.r);
+  const Y = v => H - m.b - (v - y0) / (y1 - y0) * (H - m.t - m.b);
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "img" }, host);
+  for (const t of yt) { svgEl("line", { x1: m.l, x2: W - m.r, y1: Y(t), y2: Y(t), class: t === y0 ? "base" : "gridl" }, svg); svgEl("text", { x: m.l - 8, y: Y(t) + 4, "text-anchor": "end" }, svg).textContent = yFmt(t); }
+  for (const t of niceTicks(x0, x1, Math.max(3, Math.floor((W - 80) / 90)))) svgEl("text", { x: X(t), y: H - m.b + 16, "text-anchor": "middle" }, svg).textContent = xFmt(t);
+  if (xTitle) svgEl("text", { x: W - m.r, y: H - 4, "text-anchor": "end" }, svg).textContent = xTitle;
+  for (const r of refs) {
+    svgEl("line", { x1: m.l, x2: W - m.r, y1: Y(r.y), y2: Y(r.y), stroke: `var(${r.color})`, "stroke-width": 1.5, "stroke-opacity": 0.85 }, svg);
+    svgEl("text", { x: W - m.r + 8, y: Y(r.y) + 4, "text-anchor": "start", class: "lbl" }, svg).textContent = `${r.name} ${fmt(r.y)} s`;
+  }
+  for (const s of series) {
+    const segs = []; let cur = [];
+    for (const p of s.pts) { if (p[1] == null) { if (cur.length) segs.push(cur); cur = []; } else cur.push(p); }
+    if (cur.length) segs.push(cur);
+    for (const seg of segs) svgEl("path", { d: seg.map((p, i) => (i ? "L" : "M") + X(p[0]).toFixed(1) + "," + Y(p[1]).toFixed(1)).join(""), fill: "none", stroke: `var(${s.color})`, "stroke-width": s.width || 2, "stroke-linejoin": "round", "stroke-linecap": "round", opacity: s.faint ? 0.55 : 1 }, svg);
+    if (s.dots) for (const p of s.pts) if (p[1] != null) svgEl("circle", { cx: X(p[0]), cy: Y(p[1]), r: 4, fill: `var(${s.color})`, stroke: "var(--surface)", "stroke-width": 2 }, svg);
+  }
+  // crosshair + nearest-x tooltip
+  const cross = svgEl("line", { y1: m.t, y2: H - m.b, class: "hair", visibility: "hidden" }, svg);
+  const hit = svgEl("rect", { x: m.l, y: m.t, width: W - m.l - m.r, height: H - m.t - m.b, fill: "transparent" }, svg);
+  hit.addEventListener("mousemove", e => {
+    const bx = svg.getBoundingClientRect(), px = (e.clientX - bx.left) * W / bx.width;
+    const xv = x0 + (px - m.l) / (W - m.l - m.r) * (x1 - x0);
+    let best = null;
+    for (const s of series) for (const p of s.pts) if (p[1] != null && (!best || Math.abs(p[0] - xv) < Math.abs(best - xv))) best = p[0];
+    cross.setAttribute("x1", X(best)); cross.setAttribute("x2", X(best)); cross.setAttribute("visibility", "visible");
+    const rows = series.map(s => { const p = s.pts.reduce((a, q) => q[1] != null && Math.abs(q[0] - best) < Math.abs((a?.[0] ?? Infinity) - best) ? q : a, null); return p && Math.abs(p[0] - best) <= (x1 - x0) / 40 + 1e-9 ? [s.name, tipY(p[1]), s.color] : null; }).filter(Boolean);
+    showTip(e, tipTitle(best), rows.concat(refs.map(r => [r.name, fmt(r.y), r.color])));
+  });
+  hit.addEventListener("mouseleave", () => { cross.setAttribute("visibility", "hidden"); hideTip(); });
+}
+
+/* Strip plot on a log axis: rows [{key, values, mean}] */
+function stripChart(host, rows) {
+  host.innerHTML = "";
+  const W = Math.max(host.clientWidth, 300), rowH = 30, m = { l: 118, r: 16, t: 6, b: 26 }, H = m.t + m.b + rows.length * rowH;
+  const vals = rows.flatMap(r => r.values).filter(v => v > 0);
+  const lo = Math.log10(Math.max(1, Math.min(...vals)) * 0.8), hi = Math.log10(Math.max(...vals) * 1.25);
+  const X = v => m.l + (Math.log10(Math.max(v, 1)) - lo) / (hi - lo) * (W - m.l - m.r);
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "img" }, host);
+  for (let e = Math.floor(lo); e <= Math.ceil(hi); e++) for (const k of [1, 2, 5]) {
+    const v = k * 10 ** e, lv = Math.log10(v); if (lv < lo || lv > hi) continue;
+    svgEl("line", { x1: X(v), x2: X(v), y1: m.t, y2: H - m.b, class: "gridl" }, svg);
+    svgEl("text", { x: X(v), y: H - 8, "text-anchor": "middle" }, svg).textContent = compact(v) + (k === 1 && e >= 2 ? " s" : "");
+  }
+  rows.forEach((r, i) => {
+    const cy = m.t + i * rowH + rowH / 2;
+    if (r.hl) svgEl("rect", { x: 0, y: cy - rowH / 2, width: W, height: rowH, fill: "var(--accent-wash)" }, svg);
+    svgEl("text", { x: 8, y: cy + 4, class: "lbl" }, svg).textContent = label(r.key);
+    svgEl("line", { x1: m.l, x2: W - m.r, y1: cy, y2: cy, class: "gridl" }, svg);
+    r.values.forEach((v, j) => {
+      const jitter = ((j * 37) % 11 - 5) * 1.1;
+      const c = svgEl("circle", { cx: X(v), cy: cy + jitter, r: 4, fill: `var(${COLOR[r.key]})`, "fill-opacity": 0.75, stroke: "var(--surface)", "stroke-width": 1.5 }, svg);
+      c.addEventListener("mousemove", e => showTip(e, `${label(r.key)} · lát cắt ${j + 1}`, [["Score", fmt(v) + " s"]]));
+      c.addEventListener("mouseleave", hideTip);
+    });
+    svgEl("line", { x1: X(r.mean), x2: X(r.mean), y1: cy - 10, y2: cy + 10, stroke: "var(--ink)", "stroke-width": 2, "stroke-linecap": "round" }, svg);
+  });
+}
+
+/* Heatmap: matrix[bin][host] in 0..1 or null */
+function heatmap(host, matrix, binH, nHosts, hostsPerAgent) {
+  host.innerHTML = "";
+  const W = Math.max(host.clientWidth, 300), m = { l: 58, r: 8, t: 4, b: 24 }, cellH = 13, H = m.t + m.b + nHosts * cellH;
+  const n = matrix.length, cw = (W - m.l - m.r) / n;
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "img" }, host);
+  const steps = ["--q1", "--q2", "--q3", "--q4", "--q5", "--q6", "--q7"];
+  for (let h = 0; h < nHosts; h++) {
+    const y = m.t + h * cellH;
+    if (h % hostsPerAgent === 0) svgEl("text", { x: 0, y: y + 10 }, svg).textContent = `agent ${h / hostsPerAgent + 1}`;
+    for (let b = 0; b < n; b++) {
+      const v = matrix[b] ? matrix[b][h] : null;
+      const fill = v == null ? "var(--q0)" : `var(${steps[Math.min(6, Math.floor(v * 7))]})`;
+      const r = svgEl("rect", { x: m.l + b * cw, y: y + 1, width: Math.max(cw - 1, 0.5), height: cellH - 2, fill }, svg);
+      r.addEventListener("mousemove", e => showTip(e, `Host ${h + 1} (agent ${Math.floor(h / hostsPerAgent) + 1})`,
+        [["Thời điểm", `${fmt(b * binH, 1)}–${fmt((b + 1) * binH, 1)} h`], ["SM đang dùng", v == null ? "không có quyết định" : fmt(v * 100) + "%"]]));
+      r.addEventListener("mouseleave", hideTip);
+    }
+    if (h % hostsPerAgent === 0 && h) svgEl("line", { x1: m.l, x2: W - m.r, y1: y, y2: y, stroke: "var(--surface)", "stroke-width": 2 }, svg);
+  }
+  const total = n * binH;
+  const ticks = niceTicks(0, total, 8), dec = ticks.some(t => Math.abs(t - Math.round(t)) > 1e-9) ? 1 : 0;  // 0,5 h steps on short runs
+  for (const t of ticks) svgEl("text", { x: m.l + t / binH * cw, y: H - 6, "text-anchor": "middle" }, svg).textContent = fmt(t, dec) + " h";
+}
+
+/* ---------- screen switching ---------- */
+const screens = ["d1", "d2", "d3"];
+function show(id) {
+  if (!screens.includes(id)) id = "d1";
+  for (const s of screens) $("#" + s).hidden = s !== id;
+  for (const a of document.querySelectorAll(".nav a")) a.toggleAttribute("aria-current", a.dataset.screen === id), a.dataset.screen === id && a.setAttribute("aria-current", "page");
+  render[id]();
+}
+function route() {
+  // #screen[.theme[.panel[.policy]]], e.g. #d3.light.d3-heat.BestFit
+  const [id, theme, panel, option] = location.hash.slice(1).split(".");
+  if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+  document.body.classList.toggle("focus", Boolean(panel));
+  for (const el of document.querySelectorAll("[data-panel]")) el.classList.toggle("focused", el.dataset.panel === panel);
+  if (option === "MAPPO" || option === "BestFit") st.pol = option;
+  if (option in SC) { st.scen = option; if (option in DATA.traces) st.scen3 = option; }
+  show(id || "d1");
+}
+addEventListener("hashchange", route);
+
+function segmented(host, options, current, onPick) {
+  host.innerHTML = "";
+  for (const [value, text] of options) {
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = text; b.setAttribute("aria-pressed", String(value === current));
+    b.addEventListener("click", () => { for (const x of host.children) x.setAttribute("aria-pressed", "false"); b.setAttribute("aria-pressed", "true"); onPick(value); });
+    host.appendChild(b);
+  }
+}
+const tile = (k, v, d = "") => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div>${d ? `<div class="d">${d}</div>` : ""}</div>`;
+const delta = (rel, betterLow = true) => {
+  const good = betterLow ? rel < 0 : rel > 0;
+  return `<span class="delta ${good ? "good" : "bad"}">${rel < 0 ? ICON.down : ICON.up}${pct(rel)}</span>`;
+};
+
+/* ---------- D1 ---------- */
+const st = { run: mainOf("training"), load: "1.3", pol: "MAPPO", scen: "training", scen3: "training" };
+function renderD1() {
+  const T = DATA.training;
+  segmented($("#runSeg"), Object.keys(T).map(k => [k, T[k].label]), st.run, v => { st.run = v; renderD1(); });
+  const run = T[st.run], rows = run.rows, vals = rows.filter(r => r.val != null), ref = run.refs;
+  const best = vals.reduce((a, r) => !a || r.val < a.val ? r : a, null), last = vals[vals.length - 1], end = rows[rows.length - 1];
+  $("#d1tiles").innerHTML =
+    tile("Iteration", `${fmt(end.it)}`, `${fmt(end.steps)} bước quyết định · ${fmt(end.eps)} episode`) +
+    tile("Score validation tốt nhất", `${fmt(best.val)}<small>s</small>`, `${delta(best.val / ref.BestFit - 1)} so với BestFit · iteration ${best.it}`) +
+    tile("Score validation cuối", `${fmt(last.val)}<small>s</small>`, `${delta(last.val / ref[REF2] - 1)} so với ${REF2}`) +
+    tile("Entropy cuối", fmt(end.ent, 3), "trung bình trên mọi slot") +
+    tile("Thời gian train", `${fmt(end.sec / 60, 1)}<small>phút</small>`, "4 worker, mỗi worker một JVM");
+  $("#d1sub").textContent = run.desc + (run.init ? ` · xuất phát từ BC có score ${fmt(run.init)} s` : "");
+  const c = RUNCOLOR[st.run];
+  $("#d1leg").innerHTML = `<span><i style="background:var(${c})"></i>${esc(run.label)}</span><span><i style="background:var(--s2)"></i>BestFit</span><span><i style="background:var(--s3)"></i>${REF2}</span>`;
+  const valPts = vals.map(r => [r.it, r.val]);
+  if (run.init) valPts.unshift([0, run.init]);
+  lineChart($("#chVal"), { series: [{ name: run.label, color: c, pts: valPts, dots: true }], refs: [{ y: ref.BestFit, name: "BestFit", color: "--s2" }, { y: ref[REF2], name: REF2, color: "--s3" }], height: 250, xTitle: "iteration", yMin: 0, tipTitle: x => `Iteration ${x}`, tipY: v => fmt(v) + " s" });
+  lineChart($("#chTrain"), { series: [{ name: "Score train", color: c, pts: rows.map(r => [r.it, r.train]) }], xTitle: "iteration", yMin: 0, tipTitle: x => `Iteration ${x}`, tipY: v => fmt(v) + " s" });
+  lineChart($("#chEnt"), { series: [{ name: "Entropy", color: c, pts: rows.map(r => [r.it, r.ent]) }], xTitle: "iteration", yMin: 0, yFmt: v => fmt(v, 2), tipTitle: x => `Iteration ${x}`, tipY: v => fmt(v, 3) });
+  lineChart($("#chPl"), { series: [{ name: "Policy loss", color: c, pts: rows.map(r => [r.it, r.pl]) }], xTitle: "iteration", yFmt: v => fmt(v, 2), tipTitle: x => `Iteration ${x}`, tipY: v => fmt(v, 3) });
+  lineChart($("#chVl"), { series: [{ name: "Value loss", color: c, pts: rows.map(r => [r.it, r.vl]) }], xTitle: "iteration", yMin: 0, yFmt: v => fmt(v, 2), tipTitle: x => `Iteration ${x}`, tipY: v => fmt(v, 3) });
+  $("#runTable").innerHTML = `<thead><tr><th>Lần huấn luyện</th><th>Mô tả</th><th class="num">Iteration</th><th class="num">Khởi đầu (BC)</th><th class="num">Score val. tốt nhất</th><th class="num">So với BestFit</th><th class="num">So với ${REF2}</th></tr></thead><tbody>` +
+    Object.entries(T).map(([k, r]) => { const v = r.rows.filter(x => x.val != null), b = Math.min(...v.map(x => x.val));
+      return `<tr class="${k === st.run ? "hl" : ""}"><td><i class="sw" style="background:var(${RUNCOLOR[k]})"></i>${esc(r.label)}</td><td class="wrap">${esc(r.desc)}</td><td class="num">${r.rows.length}</td><td class="num">${r.init ? fmt(r.init) + " s" : "–"}</td><td class="num">${fmt(b)} s</td><td class="num">${delta(b / r.refs.BestFit - 1)}</td><td class="num">${delta(b / r.refs[REF2] - 1)}</td></tr>`; }).join("") + "</tbody>";
+}
+
+/* ---------- D2 ---------- */
+function renderD2() {
+  segmented($("#scenSeg"), scenOpts(Object.keys(DATA.test)), st.scen, v => { st.scen = v; renderD2(); });
+  const D = DATA.test[st.scen], MAIN = mainOf(st.scen);
+  const loads = Object.keys(D).sort((a, b) => a - b);
+  segmented($("#loadSeg"), loads.map(l => [l, `Tải ${String(l).replace(".", ",")}`]), st.load, v => { st.load = v; renderD2(); });
+  const S = D[st.load], bf = S.BestFit.mean, r2 = S[REF2].mean, mp = S[MAIN];
+  const order = Object.keys(S).sort((a, b) => S[a].mean - S[b].mean);
+  const bestKey = order[0];
+  $("#d2tiles").innerHTML =
+    tile("Tốt nhất ở mức tải này", esc(label(bestKey)), `score ${fmt(S[bestKey].mean)} s`) +
+    tile("MAPPO", `${fmt(mp.mean)}<small>s</small>`, `${delta(mp.mean / bf - 1)} so với BestFit`) +
+    tile("Lát cắt MAPPO thắng BestFit", `${mp.wins_bf}<small>/ ${mp.slices.length}</small>`, `thua ${mp.losses_bf}, hòa ${mp.slices.length - mp.wins_bf - mp.losses_bf}`) +
+    tile("Wilcoxon so với BestFit", mp.p_bf == null ? "–" : (mp.p_bf < 0.001 ? "< 0,001" : fmt(mp.p_bf, 3)), mp.p_bf != null && mp.p_bf < 0.05 ? `<span class="pill ${mp.mean < bf ? "good" : "bad"}">${mp.mean < bf ? ICON.down + "tốt hơn có ý nghĩa" : ICON.up + "kém hơn có ý nghĩa"}</span>` : "khác biệt chưa có ý nghĩa thống kê");
+  stripChart($("#chStrip"), order.map(k => ({ key: k, values: S[k].slices, mean: S[k].mean, hl: k === MAIN })));
+  const lineKeys = [MAIN, "BestFit", REF2, "FCFS"];
+  $("#d2leg").innerHTML = lineKeys.map(k => `<span><i style="background:var(${COLOR[k]})"></i>${esc(label(k))}</span>`).join("");
+  lineChart($("#chLoad"), { series: lineKeys.map(k => ({ name: label(k), color: COLOR[k], dots: true, pts: loads.map(l => [+l, D[l][k].mean]) })), xFmt: v => fmt(v, 1), xTitle: "tải hiệu dụng", yMin: 0, tipTitle: x => `Tải ${fmt(x, 1)}`, tipY: v => fmt(v) + " s" });
+  const mpVal = Math.min(...DATA.training[MAIN].rows.filter(r => r.val != null).map(r => r.val));
+  const ref = DATA.training[MAIN].refs, valRows = [["MAPPO", mpVal, "--s1"], [REF2, ref[REF2], "--s3"], ["BestFit", ref.BestFit, "--s2"]];
+  const testRows = [["MAPPO", mp.mean, "--s1"], [REF2, r2, "--s3"], ["BestFit", bf, "--s2"]];
+  // Pill per side: does MAPPO beat both heuristics, one, or none
+  const verdict = rows => { const n = rows.slice(1).filter(r => rows[0][1] < r[1]).length;
+    return n === 2 ? `<span class="pill good">${ICON.down}MAPPO thắng cả hai</span>` : n === 0 ? `<span class="pill bad">${ICON.up}MAPPO thua cả hai</span>` : `<span class="pill">MAPPO thắng một</span>`; };
+  const mx = Math.max(...valRows.map(r => r[1]), ...testRows.map(r => r[1]));
+  const bars = rows => rows.map(([n, v, c]) => `<div class="bar-row"><span>${n}</span><span class="track"><span class="fill" style="width:${v / mx * 100}%;background:var(${c})"></span></span><span class="val">${fmt(v)} s</span></div>`).join("");
+  $("#valtest").innerHTML = `<div class="compare"><div><div class="eyebrow">Validation · ${SC[st.scen].label}</div>${bars(valRows)}${verdict(valRows)}</div><div><div class="eyebrow">Test · tải ${String(st.load).replace(".", ",")}</div>${bars(testRows)}${verdict(testRows)}</div></div>${st.scen === "training" ? `<p class="sub" style="margin:10px 0 0">Workload Philly thay đổi theo thời gian (tập test có nhiều job dài hơn, đến dồn dập hơn); policy học trên tập train chưa tổng quát hóa được.</p>` : ""}`;
+  $("#resTable").innerHTML = `<thead><tr><th>Chính sách</th><th class="num">Score (s)</th><th class="num">Độ lệch chuẩn</th><th class="num">So với BestFit</th><th class="num">Thắng / thua BestFit</th><th class="num">p (Wilcoxon)</th><th class="num">Chờ job ưu tiên cao (s)</th><th class="num">Util</th><th class="num">Makespan (h)</th></tr></thead><tbody>` +
+    order.map(k => { const r = S[k];
+      return `<tr class="${k === MAIN ? "hl" : ""}"><td><i class="sw" style="background:var(${COLOR[k]})"></i>${esc(label(k))}</td><td class="num">${fmt(r.mean)}</td><td class="num">${fmt(r.std)}</td><td class="num">${k === "BestFit" ? "–" : delta(r.mean / bf - 1)}</td><td class="num">${k === "BestFit" ? "–" : `${r.wins_bf} / ${r.losses_bf}`}</td><td class="num">${r.p_bf == null ? "–" : r.p_bf < 0.001 ? "< 0,001" : fmt(r.p_bf, 3)}</td><td class="num">${fmt(r.wait_high)}</td><td class="num">${fmt(r.util, 3)}</td><td class="num">${fmt(r.makespan / 3600, 2)}</td></tr>`; }).join("") + "</tbody>";
+}
+
+/* ---------- D3 ---------- */
+function renderD3() {
+  segmented($("#scen3Seg"), scenOpts(Object.keys(DATA.traces)), st.scen3, v => { st.scen3 = v; renderD3(); });
+  const T = DATA.traces[st.scen3], R = T.runs, M = R.MAPPO, B = R.BestFit;
+  segmented($("#polSeg"), [["MAPPO", "MAPPO"], ["BestFit", "BestFit"]], st.pol, v => { st.pol = v; renderD3(); });
+  const share = r => r.fit_held / r.fit_decisions;
+  $("#d3tiles").innerHTML =
+    tile("Thời gian chờ TB", `${fmt(M.stats.avg_wait)}<small>s</small>`, `MAPPO · BestFit ${fmt(B.stats.avg_wait)} s ${delta(M.stats.avg_wait / B.stats.avg_wait - 1)}`) +
+    tile("GPU utilization TB cả episode", `${fmt(M.stats.avg_gpu_util * 100, 1)}<small>%</small>`, `MAPPO · BestFit ${fmt(B.stats.avg_gpu_util * 100, 1)}%`) +
+    tile("Job vừa chỗ mà vẫn chờ", `${fmt(share(M) * 100)}<small>%</small>`, `MAPPO ${M.fit_held}/${M.fit_decisions} · BestFit ${fmt(share(B) * 100)}%`) +
+    tile("Makespan", `${fmt(M.stats.makespan / 3600, 1)}<small>h</small>`, `MAPPO · BestFit ${fmt(B.stats.makespan / 3600, 1)} h`);
+  const P = R[st.pol];
+  $("#heatTitle").textContent = `Mức dùng SM của từng host theo thời gian · ${st.pol === "MAPPO" ? "MAPPO" : "BestFit"}`;
+  $("#heatSub").textContent = `Nhóm theo ${T.groups} agent. Mỗi cột ${fmt(T.bin_h * 60)} phút; ô xám là lúc không có job chờ nên không có quyết định để ghi lại.`;
+  heatmap($("#chHeat"), P.heat, T.bin_h, T.hosts, T.hosts_per_agent);
+  $("#heatLeg").innerHTML = `<span>0%</span>` + ["--q1", "--q2", "--q3", "--q4", "--q5", "--q6", "--q7"].map(c => `<i style="background:var(${c});width:22px;height:10px;border-radius:2px;margin:0"></i>`).join("") + `<span>100% SM</span><span><i style="background:var(--q0);width:22px;height:10px;border-radius:2px"></i>không có quyết định</span>`;
+  const legend2 = `<span><i style="background:var(--s1)"></i>MAPPO</span><span><i style="background:var(--s2)"></i>BestFit</span>`;
+  $("#qLeg").innerHTML = legend2; $("#uLeg").innerHTML = legend2;
+  const ser = (r, col, color, name) => ({ name, color, pts: r.series.map(s => [s[0], s[col]]), width: 1.5 });
+  lineChart($("#chQueue"), { series: [ser(M, 1, "--s1", "MAPPO"), ser(B, 1, "--s2", "BestFit")], xFmt: v => fmt(v) + " h", yMin: 0, tipTitle: x => `${fmt(x, 2)} h`, tipY: v => fmt(v) + " job" });
+  lineChart($("#chUtil"), { series: [ser(M, 2, "--s1", "MAPPO"), ser(B, 2, "--s2", "BestFit")], xFmt: v => fmt(v) + " h", yMin: 0, yMax: 1, yFmt: v => fmt(v * 100) + "%", tipTitle: x => `${fmt(x, 2)} h`, tipY: v => fmt(v * 100, 1) + "%" });
+  const sizes = [...new Set([...Object.keys(M.by_size), ...Object.keys(B.by_size)])].sort((a, b) => a - b);
+  $("#bySize").innerHTML = `<div class="legend" style="margin-bottom:8px">${legend2.replace(/<i /g, '<i class="dot" ')}</div>` + sizes.map(g => {
+    const row = (r, c, first) => { const [n, h] = r.by_size[g] || [0, 0]; return `<div class="bar-row"><span>${first ? g + " GPU" : ""}</span><span class="track"><span class="fill" style="width:${n ? h / n * 100 : 0}%;background:var(${c})"></span></span><span class="val">${n ? fmt(h / n * 100) + "%" : "–"}</span></div>`; };
+    return `<div style="display:grid;gap:3px;margin-bottom:8px">${row(M, "--s1", true) + row(B, "--s2", false)}</div>`;
+  }).join("");
+  $("#peakTable").innerHTML = `<thead><tr><th>#</th><th class="num">GPU</th><th class="num">Thời lượng</th><th class="num">Đã chờ</th><th>Vừa host nào?</th><th>Quyết định</th></tr></thead><tbody>` +
+    P.peak.decisions.map((d, i) => {
+      const act = d.host == null ? (d.fits ? `<span class="pill warn">${ICON.warn}chờ dù vừa</span>` : `<span class="pill">chờ</span>`) : `<span class="pill good">host ${d.host + 1}</span>`;
+      return `<tr><td>${i + 1}</td><td class="num">${d.gpus}</td><td class="num">${fmt(d.duration_s / 3600, 1)} h</td><td class="num">${fmt(d.waited_s / 60)} ph</td><td>${d.fits ? "có" : "không"}</td><td>${act}</td></tr>`;
+    }).join("") + "</tbody>";
+}
+
+const render = { d1: renderD1, d2: renderD2, d3: renderD3 };
+function setupRail() {
+  const s = DATA.setup;
+  $("#setup").innerHTML = `<dt>Agent</dt><dd>${s.groups} agent</dd><dt>Workload</dt><dd>Training (Philly), hỗn hợp training + inference (Philly + Alibaba 2025); lát cắt ${s.hours} h</dd><dt>Tập test</dt><dd>${s.test_slices} lát cắt · ${s.seeds} seed</dd><dt>Dữ liệu cập nhật</dt><dd>${esc(DATA.generated)}</dd>`;
+}
+setupRail();
+route();
+let rz; new ResizeObserver(() => { clearTimeout(rz); rz = setTimeout(() => render[screens.find(s => !$("#" + s).hidden)](), 120); }).observe($("main"));
+</script>
