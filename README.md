@@ -92,6 +92,7 @@ modules/cloudsim-gym/             Py4J environment for RL (new)
   InvariantChecker                gang, capacity and disjoint-SM invariants, checked after every event
   GymServer                       standalone JVM (for debugging)
 docs/phat-bieu-bai-toan.md        problem statement, invariant proofs, NP-hardness (Vietnamese)
+docs/dac-ta-moi-truong.md         GPU model, one decision cycle (sequence diagram), MDP spec (Vietnamese)
 marl/
   cloudsim_gym/env.py             CloudSimGpuEnv (Gymnasium)
   cloudsim_gym/marl_env.py        GpuClusterMAEnv (PettingZoo), claim / auction coordinators
@@ -107,6 +108,7 @@ marl/
   validation/invariants.py        invariant sweep over many synthetic episodes
   validation/smith.py             one host, all jobs at t=0: every policy vs Smith's-rule optimum
   validation/one_gpu.py           1-GPU jobs: policies differing only in host choice must coincide
+  validation/reward_identity.py   the undiscounted return is minus the weighted wait, up to a constant
   tests/                          the tier-0 cases as pytest tests
 ```
 
@@ -211,6 +213,7 @@ Run before any experiment; a red check invalidates every result built on top of 
 .venv/Scripts/python -W ignore -m validation.invariants   # 9 policies x 5 seeds, invariants after every event
 .venv/Scripts/python -W ignore -m validation.smith        # degenerate case with a known optimum (Smith's rule)
 .venv/Scripts/python -W ignore -m validation.one_gpu      # 1-GPU jobs: host choice must not matter
+.venv/Scripts/python -W ignore -m validation.reward_identity  # return = -(weighted wait) + constant
 .venv/Scripts/python -m pytest tests -q                   # the tier-0 cases as pytest tests
 ```
 
@@ -218,7 +221,8 @@ Run before any experiment; a red check invalidates every result built on top of 
 - **Invariants:** after every placement, refused placement, release and window, `InvariantChecker` checks that every vGPU of a running job is on the job's host (gang), that CPU, RAM, SMs and memory fit (capacity), and that the SM sets of the vGPUs are disjoint and match the busy SMs (no leak). The counts are in `episode_stats["invariants"]`. Last sweep: 45 runs, 75,603 checks, 0 violations. The checks cost about 13% of the throughput; `checkInvariants: 0` turns them off.
 - **Smith's rule** (`validation/smith.py`): one host, whole-host jobs released at t = 0, where ordering by duration / weight is optimal. On random instances it checks that brute force finds nothing better, that every policy's waits match the window timing model, that no policy beats the optimum, and that the placement-only policies coincide. WSJF-BestFit reaches the optimum on 18 of 20 instances; on the other two, deciding at windows costs 1.2–1.4 s.
 - **1-GPU jobs** (`validation/one_gpu.py`): the six policies that keep arrival order give identical waits, job by job; only SJF and WSJF differ. This is the reason the inference column of the results has ties.
-- The proofs behind these checks are in `docs/phat-bieu-bai-toan.md`.
+- **Reward identity** (`validation/reward_identity.py`): with no rejection, −W·K·Σr equals Σ w_j (wait_j − δ_j − 0.01), where δ_j (arrival to the first window) depends only on the arrival time. Maximizing the undiscounted return is therefore exactly minimizing the score; 15/15 episodes match.
+- The proofs behind these checks are in `docs/phat-bieu-bai-toan.md`; the environment specification is in `docs/dac-ta-moi-truong.md`.
 
 ## Simulation environment
 
