@@ -13,6 +13,9 @@ its timing rather than continuous time:
   The runner subtracts this offset (10.01 s), so the expected waits below count
   from the first window.
 - `cpuSeconds: 0` leaves a 0.02 s CPU phase (the shortest CloudSim handles).
+- A job arriving exactly at a window is queued for it, except at the first window: CloudSim runs events
+  of equal time in the order they were scheduled, and the first window is scheduled before the arrivals
+  (found by replaying the optimum in `validation.tier1`, check 5).
 - A job's GPUs are freed a little after start + duration, and the next job can
   start only at the next window. Durations are therefore chosen as kW - 5
   (95, 5, ...): a job started at a window frees its GPUs just before window

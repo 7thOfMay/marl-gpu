@@ -618,3 +618,6 @@ marl/data/
 marl/runs/
 marl/dashboard/dashboard.html
 marl/dashboard/shots/
+
+# Thesis notes (kept locally, not published)
+docs/

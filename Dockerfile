@@ -44,7 +44,6 @@ WORKDIR /app
 COPY --from=java-build /build/modules/cloudsim-gym/target/cloudsim-gym-7.0.1-jar-with-dependencies.jar \
      modules/cloudsim-gym/target/
 COPY marl marl
-COPY docs docs
 
 RUN groupadd --gid 1000 marl && useradd --uid 1000 --gid marl --create-home marl \
     && mkdir -p marl/data marl/runs && chown -R marl:marl /app

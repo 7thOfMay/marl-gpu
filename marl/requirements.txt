@@ -4,3 +4,5 @@ gymnasium==1.4.0
 numpy==2.5.4
 PyYAML==6.0.3
 pytest==9.1.1
+# Offline optimum of tiers 1-2 (validation/optimum.py)
+ortools==9.15.6755

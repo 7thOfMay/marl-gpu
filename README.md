@@ -91,8 +91,6 @@ modules/cloudsim-gym/             Py4J environment for RL (new)
   PartitionedVgpuScheduler        the isSuitable bug fix
   InvariantChecker                gang, capacity and disjoint-SM invariants, checked after every event
   GymServer                       standalone JVM (for debugging)
-docs/phat-bieu-bai-toan.md        problem statement, invariant proofs, NP-hardness (Vietnamese)
-docs/dac-ta-moi-truong.md         GPU model, one decision cycle (sequence diagram), MDP spec (Vietnamese)
 marl/
   cloudsim_gym/env.py             CloudSimGpuEnv (Gymnasium)
   cloudsim_gym/marl_env.py        GpuClusterMAEnv (PettingZoo), claim / auction coordinators
@@ -109,6 +107,10 @@ marl/
   validation/smith.py             one host, all jobs at t=0: every policy vs Smith's-rule optimum
   validation/one_gpu.py           1-GPU jobs: policies differing only in host choice must coincide
   validation/reward_identity.py   the undiscounted return is minus the weighted wait, up to a constant
+  validation/optimum.py           window-grid model of the simulator, CP-SAT and brute-force optimum
+  validation/tier1.py             tier 1: exact optimum, simulator schedules and replayed optimum vs the model
+  validation/tier2.py             tier 2: Philly slices, ratio of each policy to CP-SAT and its lower bound
+  validation/learned.py           MAPPO / BC checkpoints as policies in tiers 1-2
   tests/                          the tier-0 cases as pytest tests
 ```
 
@@ -228,6 +230,10 @@ Run before any experiment; a red check invalidates every result built on top of 
 .venv/Scripts/python -W ignore -m validation.invariants   # 9 policies x 5 seeds, invariants after every event
 .venv/Scripts/python -W ignore -m validation.smith        # degenerate case with a known optimum (Smith's rule)
 .venv/Scripts/python -W ignore -m validation.one_gpu      # 1-GPU jobs: host choice must not matter
+.venv/Scripts/python -W ignore -m validation.tier1        # 2 hosts x 4 GPUs, 5-8 jobs: brute force = CP-SAT optimum, policies vs it
+.venv/Scripts/python -W ignore -m validation.tier2        # Philly slices of 50-200 jobs vs CP-SAT (needs data/philly_jobs.csv)
+# tier1/tier2 also run runs/ftbc_prio/best.pt (MAPPO) and runs/bc_prio/best.pt (BC) when present (needs torch);
+# --checkpoints NAME=path ... picks others, --checkpoints with no value runs the baselines only
 .venv/Scripts/python -W ignore -m validation.reward_identity  # return = -(weighted wait) + constant
 .venv/Scripts/python -m pytest tests -q                   # the tier-0 cases as pytest tests
 ```
@@ -237,7 +243,6 @@ Run before any experiment; a red check invalidates every result built on top of 
 - **Smith's rule** (`validation/smith.py`): one host, whole-host jobs released at t = 0, where ordering by duration / weight is optimal. On random instances it checks that brute force finds nothing better, that every policy's waits match the window timing model, that no policy beats the optimum, and that the placement-only policies coincide. WSJF-BestFit reaches the optimum on 18 of 20 instances; on the other two, deciding at windows costs 1.2–1.4 s.
 - **1-GPU jobs** (`validation/one_gpu.py`): the six policies that keep arrival order give identical waits, job by job; only SJF and WSJF differ. This is the reason the inference column of the results has ties.
 - **Reward identity** (`validation/reward_identity.py`): with no rejection, −W·K·Σr equals Σ w_j (wait_j − δ_j − 0.01), where δ_j (arrival to the first window) depends only on the arrival time. Maximizing the undiscounted return is therefore exactly minimizing the score; 15/15 episodes match.
-- The proofs behind these checks are in `docs/phat-bieu-bai-toan.md`; the environment specification is in `docs/dac-ta-moi-truong.md`.
 
 ## Simulation environment
 
@@ -315,7 +320,8 @@ The following exist only on the author's machine and are excluded by `.gitignore
 - run results and checkpoints (`marl/runs/`);
 - the built dashboard;
 - Java unit tests (`src/test/`);
-- the LaTeX report (`report/`).
+- the LaTeX report (`report/`);
+- the thesis notes with the proofs behind the validation checks (`docs/`).
 
 ## Built on GPUCloudSim
 
