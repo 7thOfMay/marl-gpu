@@ -1,0 +1,14 @@
+services:
+  marl:
+    build:
+      context: .
+      args:
+        # 0 = validation only (no torch, much smaller image)
+        TRAIN: ${TRAIN:-1}
+    image: marl-gpu:${TRAIN:-1}
+    volumes:
+      # Traces and results stay on the host; the image never contains them
+      - ./marl/data:/app/marl/data
+      - ./marl/runs:/app/marl/runs
+    environment:
+      - JAVA_TOOL_OPTIONS=-XX:+UseContainerSupport -XX:MaxRAMPercentage=50.0 -XX:+ExitOnOutOfMemoryError

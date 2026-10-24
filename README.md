@@ -123,7 +123,7 @@ mvn -q -DskipTests install
 # 2. Python environment (Linux/macOS: use .venv/bin/python instead of .venv/Scripts/python)
 cd marl
 python -m venv .venv
-.venv/Scripts/python -m pip install "py4j==0.10.9.9" gymnasium pettingzoo numpy pandas scipy torch pyyaml pytest
+.venv/Scripts/python -m pip install -r requirements-train.txt   # requirements.txt alone: validation only, no torch
 
 # 3. If the default java is older than 21, point to a JDK 21+
 export CLOUDSIM_JAVA="/c/Program Files/Java/jdk-23/bin/java.exe"
@@ -131,6 +131,21 @@ export CLOUDSIM_JAVA="/c/Program Files/Java/jdk-23/bin/java.exe"
 
 - `py4j` must be exactly 0.10.9.9, matching the dependency in `modules/cloudsim-gym/pom.xml`.
 - Python looks for `java` in `CLOUDSIM_JAVA`, then `JAVA_HOME`, then `PATH`.
+
+### Docker
+
+The image builds the jar (Maven, Java 21) and installs the pinned Python packages, so neither is needed on the host. One container holds both sides: each environment launches its own JVM through Py4J.
+
+```bash
+docker compose build                                   # TRAIN=0 docker compose build: validation only (~0.6 GB instead of ~2 GB)
+docker compose run --rm marl                           # tier-0 validation
+docker compose run --rm marl python -m pytest -q tests
+docker compose run --rm marl python -m mappo.train --iters 400 --workers 4 --name run1
+```
+
+- Commands run in `marl/` inside the container; `marl/data/` and `marl/runs/` are mounted from the host, so the traces are prepared once (see [Data](#data)) and results stay on the host.
+- torch is the CPU build. The JVM may use up to half of the container's memory (`JAVA_TOOL_OPTIONS` in `docker-compose.yml`).
+- `dashboard.panels` needs a local Chrome and runs on the host only.
 
 ## Data
 

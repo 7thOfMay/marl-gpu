@@ -1,0 +1,14 @@
+.git
+.idea
+.vscode
+**/target
+**/__pycache__
+**/.pytest_cache
+marl/.venv
+marl/data
+marl/runs
+marl/dashboard/dashboard.html
+documentation
+*.uml
+*.graphml
+marl/dashboard/shots

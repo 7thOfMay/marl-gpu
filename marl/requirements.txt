@@ -1,0 +1,6 @@
+# Simulator bridge, environments and validation. py4j must match modules/cloudsim-gym/pom.xml.
+py4j==0.10.9.9
+gymnasium==1.4.0
+numpy==2.5.4
+PyYAML==6.0.3
+pytest==9.1.1
