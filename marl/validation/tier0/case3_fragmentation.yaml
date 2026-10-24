@@ -1,0 +1,17 @@
+name: T0-3 placement and fragmentation
+description: >
+  Two hosts of 4 GPUs; J1 and J2 need 2 GPUs, J3 needs 4, all arrive together in
+  the queue order J1, J2, J3, each lasting one window. Packing leaves a whole host
+  for J3; spreading fragments both hosts and J3 waits. Ties go to the lower host
+  index (np.argmin / np.argmax take the first).
+cluster: {hosts: 2, gpus_per_host: 4}
+jobs:
+  - {id: J1, gpus: 2, duration: 5}
+  - {id: J2, gpus: 2, duration: 5}
+  - {id: J3, gpus: 4, duration: 5}
+expect:
+  # J1 -> host 0 (tie), J2 -> host 0 (2 left vs 4), J3 -> host 1. All start at once.
+  - {policy: BestFit, waits: [0, 0, 0], avg_wait: 0, makespan: 10, hosts: [0, 0, 1], completed: 3}
+  # J1 -> host 0 (tie), J2 -> host 1 (4 - 2 > 2 - 2). No host keeps 4 free GPUs, so J3
+  # waits one window, then takes host 0 (tie). Mean wait 10 / 3 = 3.333, makespan 20.
+  - {policy: WorstFit, waits: [0, 0, 10], avg_wait: 3.333, makespan: 20, hosts: [0, 1, 0], completed: 3}

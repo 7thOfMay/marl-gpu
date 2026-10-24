@@ -1,0 +1,16 @@
+name: T0-1 queue order
+description: >
+  One host of 4 GPUs; three jobs, each taking the whole host, arrive together with
+  equal weights. FCFS keeps arrival order, SJF runs the short jobs first.
+cluster: {hosts: 1, gpus_per_host: 4}
+jobs:                                   # occupancy: A 10 windows (100 s), B and C 1 window (10 s)
+  - {id: A, gpus: 4, duration: 95}
+  - {id: B, gpus: 4, duration: 5}
+  - {id: C, gpus: 4, duration: 5}
+expect:
+  # A -> B -> C: A waits 0, B waits for A (100), C for A and B (110). Mean 70.
+  - {policy: FCFS, waits: [0, 100, 110], avg_wait: 70, makespan: 120, completed: 3}
+  # B -> C -> A: B 0, C 10, A 20. Mean 10.
+  - {policy: SJF-BestFit, waits: [20, 0, 10], avg_wait: 10, makespan: 120, completed: 3}
+  # Equal weights: WSJF is SJF.
+  - {policy: WSJF-BestFit, waits: [20, 0, 10], avg_wait: 10, makespan: 120, completed: 3}

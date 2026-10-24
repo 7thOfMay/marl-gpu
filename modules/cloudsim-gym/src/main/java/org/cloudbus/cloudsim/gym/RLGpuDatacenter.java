@@ -43,9 +43,15 @@ public class RLGpuDatacenter extends GpuDatacenterEx {
 		int[] decide(RLGpuDatacenter datacenter, List<GpuVm> queue);
 	}
 
+	/** A successful placement: the job, when, on which host, and the pGPU of each of its vGPUs. */
+	public record Placement(int job, double time, int host, int[] pgpus) {
+	}
+
 	private final PlacementAgent agent;
 	private final int queueSize;
 	private final double maxWait;
+	private final InvariantChecker invariants;
+	private final List<Placement> placements = new ArrayList<>();
 
 	private int arrived;
 	private int completed;
@@ -64,11 +70,13 @@ public class RLGpuDatacenter extends GpuDatacenterEx {
 
 	public RLGpuDatacenter(String name, DatacenterCharacteristics characteristics,
 			VmAllocationPolicy vmAllocationPolicy, List<Storage> storageList, double schedulingInterval,
-			double placementWindow, PlacementAgent agent, int queueSize, double maxWait) throws Exception {
+			double placementWindow, PlacementAgent agent, int queueSize, double maxWait, boolean checkInvariants)
+			throws Exception {
 		super(name, characteristics, vmAllocationPolicy, storageList, schedulingInterval, placementWindow);
 		this.agent = agent;
 		this.queueSize = queueSize;
 		this.maxWait = maxWait;
+		this.invariants = checkInvariants ? new InvariantChecker() : null;
 	}
 
 	@Override
@@ -82,6 +90,13 @@ public class RLGpuDatacenter extends GpuDatacenterEx {
 	protected void processVmDestroy(org.cloudbus.cloudsim.core.SimEvent ev, boolean ack) {
 		completed++;
 		super.processVmDestroy(ev, ack);
+		checkInvariants("release");
+	}
+
+	private void checkInvariants(String event) {
+		if (invariants != null) {
+			invariants.check(getHostList(), (GpuVmAllocationPolicy) getVmAllocationPolicy(), event, CloudSim.clock());
+		}
 	}
 
 	@Override
@@ -119,16 +134,21 @@ public class RLGpuDatacenter extends GpuDatacenterEx {
 				if (policy.allocateHostForGuest(vm, hosts.get(action))) {
 					placed++;
 					sumWait += now - vm.getArrivalTime();
+					placements.add(new Placement(vm.getId(), now, action, vm.getVgpuList().stream()
+							.mapToInt(v -> v.getVideoCard().getVgpuScheduler().getPgpuForVgpu(v).getId()).toArray()));
 					processVmCreate(vm, entry.getValue(), true);
 					queue.remove(entry);
 				} else {
 					invalidActions++;
 				}
+				// A refused placement must roll back completely, so check after both outcomes
+				checkInvariants("place job " + vm.getId() + " on host " + action);
 			} else if (action != DEFER) {
 				invalidActions++;
 			}
 		}
 		refreshGpuTaskProcessing();
+		checkInvariants("window");
 		lastUtil = gpuUtilization();
 		lastQueueLength = queue.size();
 		lastQueueWeight = queue.stream().mapToDouble(e -> priority.applyAsDouble(e.getKey())).sum();
@@ -224,5 +244,14 @@ public class RLGpuDatacenter extends GpuDatacenterEx {
 
 	public int getQueueLength() {
 		return getNewVms().size();
+	}
+
+	public List<Placement> getPlacements() {
+		return placements;
+	}
+
+	/** Null when the invariants are not checked. */
+	InvariantChecker getInvariants() {
+		return invariants;
 	}
 }

@@ -1,0 +1,15 @@
+name: T0-4 gang invariant
+description: >
+  Two hosts of 4 GPUs and one job of 5 GPUs. The cluster has 8 free GPUs, but no
+  host has 5, so the job must never run: splitting it 4 + 1 would break the gang
+  invariant. allowOversize lets the job past the loader; it is rejected after maxWait.
+cluster: {hosts: 2, gpus_per_host: 4}
+config: {allowOversize: 1, maxWait: 60}
+jobs:
+  - {id: G, gpus: 5, duration: 5}
+expect:
+  # The mask never offers a host, so BestFit always defers.
+  - {policy: BestFit, completed: 0, rejected: 1, placed: 0, invalid_actions: 0}
+  # Forcing the job onto host 0 at every window: the allocator must refuse every time
+  # and roll back completely (the invariants are checked after each refusal too).
+  - {policy: Forced-Host0, completed: 0, rejected: 1, placed: 0, min_invalid_actions: 1}

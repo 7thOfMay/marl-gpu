@@ -19,6 +19,7 @@ import org.cloudbus.cloudsim.gpu.GpuVm;
 import org.cloudbus.cloudsim.gpu.GpuVmAllocationPolicySimple;
 import org.cloudbus.cloudsim.gpu.Pgpu;
 import org.cloudbus.cloudsim.gpu.Vgpu;
+import org.cloudbus.cloudsim.gpu.performance.PerformanceVgpuSchedulerSpaceShared;
 import org.cloudbus.cloudsim.gpu.performance.models.PerformanceModelGpuNull;
 import org.cloudbus.cloudsim.gpu.VideoCard;
 import org.cloudbus.cloudsim.gpu.VideoCardTags;
@@ -49,32 +50,39 @@ final class ClusterFactory {
 	private static final int VM_RAM_MB = 16 * 1024;
 	private static final long VM_BW = 125;
 	private static final long VM_IMAGE_MB = 10 * 1024;
-	/** CPU time of a job before and after its GPU task (s). */
-	private static final double CPU_SECONDS = 1;
+	/**
+	 * Shortest CPU phase of a job (s). A CPU phase shorter than CloudSim's minimum time
+	 * between events (0.01 s) never ends, so the job's GPU task never starts; 0.02 s works.
+	 */
+	static final double MIN_CPU_SECONDS = 0.02;
 
 	private ClusterFactory() {
 	}
 
 	static RLGpuDatacenter createDatacenter(GymConfig cfg, RLGpuDatacenter.PlacementAgent agent) throws Exception {
+		if (cfg.pgpusPerCard < 1 || cfg.pgpusPerCard > VideoCardTags.NVIDIA_A16_CARD_GPUS) {
+			throw new IllegalArgumentException("pgpusPerCard must be 1.." + VideoCardTags.NVIDIA_A16_CARD_GPUS);
+		}
 		List<PowerGpuHost> hosts = new ArrayList<>();
 		for (int hostId = 0; hostId < cfg.numHosts; hostId++) {
-			hosts.add(createHost(hostId, cfg.cardsPerHost));
+			hosts.add(createHost(hostId, cfg));
 		}
 		LinkedList<Storage> storageList = new LinkedList<>();
 		DatacenterCharacteristics characteristics = new DatacenterCharacteristics("x86", "Linux", "KVM", hosts, 0, 0,
 				0, 0, 0);
 		return new RLGpuDatacenter("Datacenter", characteristics, new GpuVmAllocationPolicySimple(hosts),
-				storageList, cfg.schedulingInterval, cfg.placementWindow, agent, cfg.queueSize, cfg.maxWait);
+				storageList, cfg.schedulingInterval, cfg.placementWindow, agent, cfg.queueSize, cfg.maxWait,
+				cfg.checkInvariants);
 	}
 
-	private static PowerGpuHost createHost(int hostId, int numCards) {
+	private static PowerGpuHost createHost(int hostId, GymConfig cfg) {
 		List<Pe> peList = new ArrayList<>();
 		for (int peId = 0; peId < GpuHostTags.DUAL_INTEL_XEON_PLATINUM_8380_NUM_PES; peId++) {
 			peList.add(new Pe(peId, new PeProvisionerSimple(GpuHostTags.DUAL_INTEL_XEON_PLATINUM_8380_PE_MIPS)));
 		}
 		List<VideoCard> videoCards = new ArrayList<>();
-		for (int videoCardId = 0; videoCardId < numCards; videoCardId++) {
-			videoCards.add(createA16(videoCardId));
+		for (int videoCardId = 0; videoCardId < cfg.cardsPerHost; videoCardId++) {
+			videoCards.add(createA16(videoCardId, cfg.pgpusPerCard, cfg.partitionedVgpu));
 		}
 		return new PowerGpuHost(hostId, GpuHostTags.DUAL_INTEL_XEON_PLATINUM_8380_A16,
 				new RamProvisionerSimple(GpuHostTags.DUAL_INTEL_XEON_PLATINUM_8380_RAM),
@@ -85,20 +93,24 @@ final class ClusterFactory {
 						GpuHostTags.DUAL_INTEL_XEON_PLATINUM_8380_STATIC_POWER_PERCENT));
 	}
 
-	private static PowerVideoCard createA16(int videoCardId) {
+	/** An A16 with its first numPgpus pGPUs; partitioned picks the fixed vGPU scheduler. */
+	private static PowerVideoCard createA16(int videoCardId, int numPgpus, boolean partitioned) {
 		List<Pgpu> pgpus = new ArrayList<>();
-		for (int pgpuId = 0; pgpuId < VideoCardTags.NVIDIA_A16_CARD_GPUS; pgpuId++) {
+		for (int pgpuId = 0; pgpuId < numPgpus; pgpuId++) {
 			List<Pe> pes = new ArrayList<>();
 			for (int peId = 0; peId < VideoCardTags.NVIDIA_A16_CARD_GPU_PES; peId++) {
 				pes.add(new Pe(peId, new GpuPeProvisionerSimple(VideoCardTags.NVIDIA_A16_CARD_PE_MIPS)));
 			}
 			// pGPU ids are unique within the host
-			pgpus.add(new Pgpu(videoCardId * VideoCardTags.NVIDIA_A16_CARD_GPUS + pgpuId, VideoCardTags.NVIDIA_A16_GPU_TYPE, pes,
+			pgpus.add(new Pgpu(videoCardId * numPgpus + pgpuId, VideoCardTags.NVIDIA_A16_GPU_TYPE, pes,
 					new GpuGddramProvisionerSimple(VideoCardTags.NVIDIA_A16_CARD_GPU_MEM),
 					new GpuBwProvisionerShared(VideoCardTags.NVIDIA_A16_CARD_BW_PER_BUS)));
 		}
-		PartitionedVgpuScheduler vgpuScheduler = new PartitionedVgpuScheduler(
-				VideoCardTags.NVIDIA_A16_CARD, pgpus, new PgpuSelectionPolicySimple(), new PerformanceModelGpuNull());
+		PerformanceVgpuSchedulerSpaceShared vgpuScheduler = partitioned
+				? new PartitionedVgpuScheduler(VideoCardTags.NVIDIA_A16_CARD, pgpus, new PgpuSelectionPolicySimple(),
+						new PerformanceModelGpuNull())
+				: new PerformanceVgpuSchedulerSpaceShared(VideoCardTags.NVIDIA_A16_CARD, pgpus,
+						new PgpuSelectionPolicySimple(), new PerformanceModelGpuNull());
 		return new PowerVideoCard(videoCardId, VideoCardTags.NVIDIA_A16_CARD, vgpuScheduler,
 				new VideoCardBwProvisionerShared(BusTags.PCI_E_4_X16_BW), PowerVideoCardTags.getA16PowerModel(false));
 	}
@@ -122,11 +134,11 @@ final class ClusterFactory {
 	}
 
 	/** One cloudlet per vGPU, all of the same length, like data-parallel workers. */
-	static List<GpuCloudlet> createCloudlets(Job job, int brokerId) {
+	static List<GpuCloudlet> createCloudlets(Job job, int brokerId, double cpuSeconds) {
 		List<GpuCloudlet> cloudlets = new ArrayList<>(job.numGpus());
 		// One block per SM, each lasting the job's duration
 		long blockLength = (long) (VideoCardTags.NVIDIA_A16_CARD_PE_MIPS * job.duration());
-		long length = (long) (GpuHostTags.DUAL_INTEL_XEON_PLATINUM_8380_PE_MIPS * CPU_SECONDS);
+		long length = (long) (GpuHostTags.DUAL_INTEL_XEON_PLATINUM_8380_PE_MIPS * Math.max(cpuSeconds, MIN_CPU_SECONDS));
 		for (int g = 0; g < job.numGpus(); g++) {
 			int id = job.id() * MAX_GPUS_PER_JOB + g;
 			GpuTask gpuTask = new GpuTask(id, blockLength, job.sms(), 1024, 1024, job.memMb(),

@@ -1,0 +1,17 @@
+name: T0-6 sharing one pGPU
+description: >
+  One host with a single pGPU (10 SMs, 16 GB) and two jobs of one vGPU each, 5 SMs
+  and 4 GB. Both fit on the pGPU at once, on disjoint SMs. This is the regression
+  test of the isSuitable fix (PartitionedVgpuScheduler); with GPUCloudSim's original
+  scheduler the second vGPU is refused and waits for the first to finish.
+cluster: {hosts: 1, gpus_per_host: 1}
+jobs:
+  - {id: V1, gpus: 1, sms: 5, mem_mb: 4096, duration: 5}
+  - {id: V2, gpus: 1, sms: 5, mem_mb: 4096, duration: 5}
+expect:
+  # Fixed scheduler: both start in the first window on pGPU 0.
+  - {policy: BestFit, waits: [0, 0], pgpus: [[0], [0]], invalid_actions: 0, completed: 2}
+  # Original scheduler (bug confirmed): the mask, which counts free SMs, offers the host,
+  # the allocator refuses V2 (one invalid action) and V2 starts one window later.
+  - {policy: BestFit, config: {partitionedVgpu: 0}, waits: [0, 10], pgpus: [[0], [0]],
+     invalid_actions: 1, completed: 2}

@@ -92,7 +92,7 @@ public class CloudSimGymEnv implements RLGpuDatacenter.PlacementAgent {
 	}
 
 	private int pgpusPerHost() {
-		return cfg.cardsPerHost * VideoCardTags.NVIDIA_A16_CARD_GPUS;
+		return cfg.cardsPerHost * cfg.pgpusPerCard;
 	}
 
 	/** {H, K, HEADER, HOST_FEATURES, JOB_FEATURES, pGPUs per host}. */
@@ -103,7 +103,7 @@ public class CloudSimGymEnv implements RLGpuDatacenter.PlacementAgent {
 	/** Aborts the running episode, if any, and starts a new one. */
 	public synchronized byte[] reset() throws Exception {
 		stop();
-		jobs = traceTable != null ? Workload.fromTable(traceTable, pgpusPerHost()) : Workload.synthetic(cfg);
+		jobs = traceTable != null ? Workload.fromTable(traceTable, pgpusPerHost(), cfg.allowOversize) : Workload.synthetic(cfg);
 		aborting = false;
 		finished = false;
 		simError = null;
@@ -131,6 +131,23 @@ public class CloudSimGymEnv implements RLGpuDatacenter.PlacementAgent {
 	/** Metrics of the last finished episode, as JSON. */
 	public String episodeStats() {
 		return stats;
+	}
+
+	/**
+	 * Placements of the current or last episode as a JSON list of
+	 * {job, time, host, pgpus}, pgpus giving the pGPU of each vGPU of the job.
+	 */
+	public String placements() {
+		if (datacenter == null) {
+			return "[]";
+		}
+		StringBuilder json = new StringBuilder("[");
+		for (RLGpuDatacenter.Placement p : datacenter.getPlacements()) {
+			json.append(json.length() == 1 ? "" : ", ").append(String.format(Locale.ROOT,
+					"{\"job\": %d, \"time\": %.3f, \"host\": %d, \"pgpus\": %s}", p.job(), p.time(), p.host(),
+					Arrays.toString(p.pgpus())));
+		}
+		return json.append("]").toString();
 	}
 
 	public synchronized void close() throws InterruptedException {
@@ -174,7 +191,7 @@ public class CloudSimGymEnv implements RLGpuDatacenter.PlacementAgent {
 			List<GpuCloudlet> cloudlets = new ArrayList<>();
 			for (Job job : jobs) {
 				vms.add(ClusterFactory.createVm(job, broker.getId()));
-				cloudlets.addAll(ClusterFactory.createCloudlets(job, broker.getId()));
+				cloudlets.addAll(ClusterFactory.createCloudlets(job, broker.getId(), cfg.cpuSeconds));
 			}
 			broker.submitGuestList(vms);
 			broker.submitCloudletList(cloudlets);
@@ -367,12 +384,25 @@ public class CloudSimGymEnv implements RLGpuDatacenter.PlacementAgent {
 		StringBuilder levels = new StringBuilder();
 		byPriority.forEach((p, v) -> levels.append(levels.length() == 0 ? "" : ", ")
 				.append(String.format(Locale.ROOT, "\"%s\": %.3f", p, v[1] / v[0])));
+		// Per-job waits in job order, maxWait for a rejected job: what the hand-checked cases compare
+		StringBuilder waits = new StringBuilder();
+		for (Job job : jobs) {
+			boolean done = returned[job.id()] == job.numGpus();
+			waits.append(waits.length() == 0 ? "" : ", ").append(
+					String.format(Locale.ROOT, "%.3f", done ? start[job.id()] - job.arrival() : cfg.maxWait));
+		}
+		InvariantChecker inv = datacenter.getInvariants();
+		String invariants = inv == null ? "null"
+				: String.format(Locale.ROOT, "{\"checks\": %d, \"violations\": %d, \"messages\": [%s]}", inv.getChecks(),
+						inv.getViolations(), String.join(", ",
+								inv.getMessages().stream().map(m -> "\"" + m.replace("\"", "'") + "\"").toList()));
 		return String.format(Locale.ROOT,
 				"{\"jobs\": %d, \"completed\": %d, \"rejected\": %d, \"invalid_actions\": %d, \"makespan\": %.3f, "
 						+ "\"avg_wait\": %.3f, \"avg_gpu_weighted_wait\": %.3f, \"avg_priority_weighted_wait\": %.3f, "
 						+ "\"weighted_score\": %.3f, \"wait_by_priority\": {%s}, \"avg_jct\": %.3f, \"avg_gpu_util\": %.5f, "
-						+ "\"energy_j\": %.1f}",
+						+ "\"energy_j\": %.1f, \"waits\": [%s], \"invariants\": %s}",
 				jobs.size(), completed, datacenter.getRejected(), datacenter.getInvalidActions(), endClock, avgWait,
-				avgGpuWait, avgWeightedWait, weightedScore, levels, avgJct, avgUtil, datacenter.getConsumedEnergy());
+				avgGpuWait, avgWeightedWait, weightedScore, levels, avgJct, avgUtil, datacenter.getConsumedEnergy(),
+				waits, invariants);
 	}
 }

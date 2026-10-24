@@ -1,0 +1,17 @@
+name: T0-2 weights
+description: >
+  Case 1 with job A weighted 20. WSJF (Smith's rule, smallest duration / weight
+  first) must now run A first, unlike SJF. Catches a weight that is ignored or
+  applied the wrong way round.
+cluster: {hosts: 1, gpus_per_host: 4}
+jobs:
+  - {id: A, gpus: 4, duration: 95, priority: 20}   # 95 / 20 = 4.75
+  - {id: B, gpus: 4, duration: 5, priority: 1}     # 5 / 1 = 5
+  - {id: C, gpus: 4, duration: 5, priority: 1}
+expect:
+  # A -> B -> C: weighted wait (20*0 + 1*100 + 1*110) / 22 = 210 / 22 = 9.545
+  - {policy: WSJF-BestFit, waits: [0, 100, 110], weighted_wait: 9.545}
+  # B -> C -> A: (20*20 + 1*0 + 1*10) / 22 = 410 / 22 = 18.636
+  - {policy: SJF-BestFit, waits: [20, 0, 10], weighted_wait: 18.636}
+  # Highest priority first: same order as WSJF here.
+  - {policy: Priority-BestFit, waits: [0, 100, 110], weighted_wait: 9.545}

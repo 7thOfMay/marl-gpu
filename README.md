@@ -21,12 +21,13 @@ Reinforcement-learning agents written in Python (PyTorch, Gymnasium, PettingZoo)
 4. [Installation](#installation)
 5. [Data](#data)
 6. [Running](#running)
-7. [Simulation environment](#simulation-environment)
-8. [Multi-agent RL](#multi-agent-rl)
-9. [Technical notes](#technical-notes)
-10. [Not in this repository](#not-in-this-repository)
-11. [Built on GPUCloudSim](#built-on-gpucloudsim)
-12. [References](#references)
+7. [Validation](#validation)
+8. [Simulation environment](#simulation-environment)
+9. [Multi-agent RL](#multi-agent-rl)
+10. [Technical notes](#technical-notes)
+11. [Not in this repository](#not-in-this-repository)
+12. [Built on GPUCloudSim](#built-on-gpucloudsim)
+13. [References](#references)
 
 ## Highlights
 
@@ -88,16 +89,25 @@ modules/cloudsim-gym/             Py4J environment for RL (new)
   CloudSimGymEnv                  Py4J entry point: reset, step, spec, loadJobs, set
   ClusterFactory, Workload, Job   builds A16 clusters, job → VM + vGPUs
   PartitionedVgpuScheduler        the isSuitable bug fix
+  InvariantChecker                gang, capacity and disjoint-SM invariants, checked after every event
   GymServer                       standalone JVM (for debugging)
+docs/phat-bieu-bai-toan.md        problem statement, invariant proofs, NP-hardness (Vietnamese)
 marl/
   cloudsim_gym/env.py             CloudSimGpuEnv (Gymnasium)
   cloudsim_gym/marl_env.py        GpuClusterMAEnv (PettingZoo), claim / auction coordinators
   cloudsim_gym/capacity.py        capacity bookkeeping within one window
   cloudsim_gym/baselines.py       FCFS, FirstFit, BestFit, SJF-BestFit, Priority-BestFit, WSJF-BestFit, WorstFit, RandomValid
   cloudsim_gym/traces/            Philly (training) and Alibaba 2025 (inference) trace loaders
+  cloudsim_gym/instances.py       hand-written instances (YAML) for the validation cases
   mappo/                          model, train, bc, evaluate, sweep, workload, vec_env
   dashboard/                      build.py, template.html, trace_run.py
   experiments/philly_baselines.py
+  validation/tier0/               cases with hand-computed answers (YAML) and their timing model
+  validation/tier0.py             runs them: [PASS]/[FAIL] per check, exit code 1 on failure
+  validation/invariants.py        invariant sweep over many synthetic episodes
+  validation/smith.py             one host, all jobs at t=0: every policy vs Smith's-rule optimum
+  validation/one_gpu.py           1-GPU jobs: policies differing only in host choice must coincide
+  tests/                          the tier-0 cases as pytest tests
 ```
 
 ## Installation
@@ -111,7 +121,7 @@ mvn -q -DskipTests install
 # 2. Python environment (Linux/macOS: use .venv/bin/python instead of .venv/Scripts/python)
 cd marl
 python -m venv .venv
-.venv/Scripts/python -m pip install "py4j==0.10.9.9" gymnasium pettingzoo numpy pandas scipy torch
+.venv/Scripts/python -m pip install "py4j==0.10.9.9" gymnasium pettingzoo numpy pandas scipy torch pyyaml pytest
 
 # 3. If the default java is older than 21, point to a JDK 21+
 export CLOUDSIM_JAVA="/c/Program Files/Java/jdk-23/bin/java.exe"
@@ -192,6 +202,24 @@ env.close()
 
 To use a trace instead of the synthetic workload, pass `CloudSimGpuEnv(jobs=table)`, where `table` has shape `(N, 6)` with columns `[arrival_s, num_gpus, sms, mem_mb, duration_s, priority]`. A `(N, 5)` table gives every job priority 1.
 
+## Validation
+
+Run before any experiment; a red check invalidates every result built on top of it. Run in `marl/`:
+
+```bash
+.venv/Scripts/python -W ignore -m validation.tier0        # 6 hand-checked cases, 14 runs
+.venv/Scripts/python -W ignore -m validation.invariants   # 9 policies x 5 seeds, invariants after every event
+.venv/Scripts/python -W ignore -m validation.smith        # degenerate case with a known optimum (Smith's rule)
+.venv/Scripts/python -W ignore -m validation.one_gpu      # 1-GPU jobs: host choice must not matter
+.venv/Scripts/python -m pytest tests -q                   # the tier-0 cases as pytest tests
+```
+
+- **Tier 0** (`validation/tier0/*.yaml`): one or two hosts and 2–5 jobs, with answers computed by hand: queue order (FCFS vs SJF), weights (WSJF vs SJF), fragmentation (BestFit vs WorstFit), the gang invariant (a 5-GPU job on 4-GPU hosts), the capacity invariant, and two vGPUs sharing one pGPU (the regression test of the `isSuitable` fix, plus the original scheduler's behavior). `validation/tier0/README.md` gives the timing model the hand calculations use.
+- **Invariants:** after every placement, refused placement, release and window, `InvariantChecker` checks that every vGPU of a running job is on the job's host (gang), that CPU, RAM, SMs and memory fit (capacity), and that the SM sets of the vGPUs are disjoint and match the busy SMs (no leak). The counts are in `episode_stats["invariants"]`. Last sweep: 45 runs, 75,603 checks, 0 violations. The checks cost about 13% of the throughput; `checkInvariants: 0` turns them off.
+- **Smith's rule** (`validation/smith.py`): one host, whole-host jobs released at t = 0, where ordering by duration / weight is optimal. On random instances it checks that brute force finds nothing better, that every policy's waits match the window timing model, that no policy beats the optimum, and that the placement-only policies coincide. WSJF-BestFit reaches the optimum on 18 of 20 instances; on the other two, deciding at windows costs 1.2–1.4 s.
+- **1-GPU jobs** (`validation/one_gpu.py`): the six policies that keep arrival order give identical waits, job by job; only SJF and WSJF differ. This is the reason the inference column of the results has ties.
+- The proofs behind these checks are in `docs/phat-bieu-bai-toan.md`.
+
 ## Simulation environment
 
 | Component | Value |
@@ -206,7 +234,14 @@ To use a trace instead of the synthetic workload, pass `CloudSimGpuEnv(jobs=tabl
 | Reward | −(priority-weighted waiting time accrued in the window) / (window · K) − 10 · rejected jobs; summed over an episode, this is minus the total weighted waiting time |
 | Termination | When every job has finished or been rejected; a job waiting longer than `maxWait` is rejected |
 
-Configuration keys (see `GymConfig.java`): `numHosts`, `cardsPerHost`, `numJobs`, `meanInterarrival`, `minDuration`, `maxDuration`, `placementWindow`, `queueSize`, `maxWait`, `schedulingInterval`, `seed`, `quiet`.
+Configuration keys (see `GymConfig.java`): `numHosts`, `cardsPerHost`, `numJobs`, `meanInterarrival`, `minDuration`, `maxDuration`, `placementWindow`, `queueSize`, `maxWait`, `schedulingInterval`, `seed`, `quiet`, and for validation:
+- `cpuSeconds` (default 1): CPU phase of a job before its GPU task. 0 is raised to 0.02 s: a CPU phase shorter than CloudSim's minimum time between events (0.01 s) never ends, so the job never starts its GPU task.
+- `pgpusPerCard` (default 4): pGPUs per A16 card, 1–4, for hosts of 1–3 GPUs.
+- `allowOversize` (default 0): accept jobs asking more GPUs than a host has; they are never placed and are rejected after `maxWait`.
+- `partitionedVgpu` (default 1): 0 restores GPUCloudSim's original vGPU scheduler and its `isSuitable` bug.
+- `checkInvariants` (default 1): check the allocation invariants after every event.
+
+`CloudSimGymEnv.placements()` returns each placement (job, time, host, pGPU of each vGPU) as JSON.
 
 **The Philly trace in the environment:**
 - Each Philly GPU becomes one whole A16 pGPU.
@@ -260,7 +295,7 @@ The following exist only on the author's machine and are excluded by `.gitignore
 - trace data (`marl/data/`);
 - run results and checkpoints (`marl/runs/`);
 - the built dashboard;
-- unit tests (`src/test/`);
+- Java unit tests (`src/test/`);
 - the LaTeX report (`report/`).
 
 ## Built on GPUCloudSim

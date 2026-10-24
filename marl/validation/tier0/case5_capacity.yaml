@@ -1,0 +1,15 @@
+name: T0-5 capacity invariant
+description: >
+  One host of 4 GPUs and five 1-GPU jobs of one window each, arriving together.
+  Four run at once; the fifth must wait for a GPU to be freed.
+cluster: {hosts: 1, gpus_per_host: 4}
+jobs:
+  - {id: J1, gpus: 1, duration: 5}
+  - {id: J2, gpus: 1, duration: 5}
+  - {id: J3, gpus: 1, duration: 5}
+  - {id: J4, gpus: 1, duration: 5}
+  - {id: J5, gpus: 1, duration: 5}
+expect:
+  # Waits 0, 0, 0, 0, 10: mean 2. Makespan 2 windows.
+  - {policy: FCFS, waits: [0, 0, 0, 0, 10], avg_wait: 2, makespan: 20, completed: 5}
+  - {policy: BestFit, waits: [0, 0, 0, 0, 10], avg_wait: 2, makespan: 20, completed: 5}

@@ -51,6 +51,11 @@ public final class Workload {
 
 	/** Decodes a little-endian float64 table of {@link #JOB_COLUMNS} columns. */
 	public static List<Job> fromTable(byte[] table, int gpusPerHost) {
+		return fromTable(table, gpusPerHost, false);
+	}
+
+	/** With allowOversize, keeps jobs asking more GPUs than a host has (they can never be placed). */
+	public static List<Job> fromTable(byte[] table, int gpusPerHost, boolean allowOversize) {
 		ByteBuffer buf = ByteBuffer.wrap(table).order(ByteOrder.LITTLE_ENDIAN);
 		int rows = table.length / (Double.BYTES * JOB_COLUMNS);
 		List<Job> jobs = new ArrayList<>(rows);
@@ -60,7 +65,8 @@ public final class Workload {
 			if (sms < 1 || sms > VideoCardTags.NVIDIA_A16_CARD_GPU_PES || mem > VideoCardTags.NVIDIA_A16_CARD_GPU_MEM) {
 				throw new IllegalArgumentException("job " + i + " does not fit an A16 pGPU: " + sms + " SMs, " + mem + " MB");
 			}
-			if (gpus < 1 || gpus > Math.min(gpusPerHost, ClusterFactory.MAX_GPUS_PER_JOB)) {
+			int maxGpus = allowOversize ? ClusterFactory.MAX_GPUS_PER_JOB : Math.min(gpusPerHost, ClusterFactory.MAX_GPUS_PER_JOB);
+			if (gpus < 1 || gpus > maxGpus) {
 				throw new IllegalArgumentException("job " + i + " asks " + gpus + " GPUs; a host has " + gpusPerHost);
 			}
 			if (!(priority > 0)) {

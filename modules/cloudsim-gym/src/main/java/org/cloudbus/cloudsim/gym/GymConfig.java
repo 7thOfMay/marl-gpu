@@ -32,6 +32,16 @@ public class GymConfig {
 	public long seed = 0;
 	/** Silences CloudSim's console output while an episode runs. */
 	public boolean quiet = true;
+	/** CPU time of a job before its GPU task (s); at least 0.02 s, see {@link ClusterFactory#MIN_CPU_SECONDS}. */
+	public double cpuSeconds = 1;
+	/** pGPUs per card, 1..4 (an A16 has 4); with 1 card per host this gives hosts of 1, 2, 3 or 4 GPUs. */
+	public int pgpusPerCard = 4;
+	/** Accepts jobs asking more GPUs than a host has; they can never be placed and are rejected after maxWait. */
+	public boolean allowOversize = false;
+	/** Uses {@link PartitionedVgpuScheduler}; false restores GPUCloudSim's scheduler and its isSuitable bug. */
+	public boolean partitionedVgpu = true;
+	/** Checks the allocation invariants after every placement and release (see {@link InvariantChecker}). */
+	public boolean checkInvariants = true;
 
 	public void set(String key, double value) {
 		switch (key) {
@@ -47,6 +57,11 @@ public class GymConfig {
 		case "schedulingInterval" -> schedulingInterval = value;
 		case "seed" -> seed = (long) value;
 		case "quiet" -> quiet = value != 0;
+		case "cpuSeconds" -> cpuSeconds = value;
+		case "pgpusPerCard" -> pgpusPerCard = (int) value;
+		case "allowOversize" -> allowOversize = value != 0;
+		case "partitionedVgpu" -> partitionedVgpu = value != 0;
+		case "checkInvariants" -> checkInvariants = value != 0;
 		default -> throw new IllegalArgumentException("unknown config key: " + key);
 		}
 	}
