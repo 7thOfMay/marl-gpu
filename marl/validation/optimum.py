@@ -10,10 +10,11 @@ discrete problem:
        is scheduled at start-up, before the arrivals, every later one at the
        window before it, after them. Found by replaying the optimum (check 5
        of tier 1), which a policy's schedule alone could not reveal
-  q_j  windows it occupies: a job started at t_k frees its GPUs just after
-       t_k + c + p_j, c its CPU phase (cpuSeconds, at least 0.02 s) plus event
-       delays of a few hundredths of a second, so the next job can take them at
-       the first window after that
+  q_j  windows it occupies: a job started at t_k frees its GPUs at
+       t_k + c + p_j + 0.140 s, c its CPU phase (cpuSeconds, at least 0.02 s);
+       the 0.140 s are the start delay and the copy of the GPU task's data to
+       and from the GPU (RELEASE_DELAY). The next job can take the GPUs at the
+       first window after that
   objective  sum_j w_j (t_{k_j} + ACK_DELAY - r_j) / sum_j w_j, the report's score
 
 A schedule picks a window k_j >= e_j and a host h_j per job; it is feasible when
@@ -45,10 +46,16 @@ from dataclasses import dataclass
 import numpy as np
 
 ACK_DELAY = 0.01
-# Shortest CPU phase CloudSim runs (s), and the event delays on top of it before the GPUs are free;
-# tier 1 measures them: with cpuSeconds 0, duration kW - 5 occupies k windows and kW occupies k + 1
+# Shortest CPU phase and GPU run CloudSim runs (s); ClusterFactory raises shorter ones to these
 MIN_CPU = 0.02
-RELEASE_DELAY = 0.03
+MIN_GPU = 0.02
+# From the window to the release of the GPUs, on top of the CPU phase and the run time: the start delay,
+# then GpuDatacenter.processGpuMemoryTransfer copies the GPU task's 1024 MB input before it runs and its
+# 1024 MB output after it, each at PCI_E_3_X16_BW = 15750 MB/s. Measured (validation.queueing found it):
+# the next job keeps its window while the slack to it is 0.142 s or more, and loses it at 0.140 s
+PCIE_MB_PER_S = 15750
+TASK_DATA_MB = 1024
+RELEASE_DELAY = ACK_DELAY + 2 * TASK_DATA_MB / PCIE_MB_PER_S
 
 
 @dataclass
@@ -88,7 +95,8 @@ class GridInstance:
     @property
     def occupancy(self) -> np.ndarray:
         """q_j: windows from the start window to the first window that sees the GPUs free."""
-        return np.ceil((self.duration + max(self.cpu, MIN_CPU) + RELEASE_DELAY) / self.window).astype(int)
+        run = np.maximum(self.duration, MIN_GPU)
+        return np.ceil((run + max(self.cpu, MIN_CPU) + RELEASE_DELAY) / self.window).astype(int)
 
     def time_of(self, k) -> np.ndarray:
         return self.tau0 + np.asarray(k) * self.window

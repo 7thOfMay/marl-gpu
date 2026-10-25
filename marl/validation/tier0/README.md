@@ -16,8 +16,10 @@ its timing rather than continuous time:
 - A job arriving exactly at a window is queued for it, except at the first window: CloudSim runs events
   of equal time in the order they were scheduled, and the first window is scheduled before the arrivals
   (found by replaying the optimum in `validation.tier1`, check 5).
-- A job's GPUs are freed a little after start + duration, and the next job can
-  start only at the next window. Durations are therefore chosen as kW - 5
+- A job's GPUs are freed a little after start + duration (0.14 s after the CPU
+  phase and the run: the start delay and the copy of the GPU task's data to and
+  from the GPU, see `validation/optimum.py`), and the next job can start only at
+  the next window. Durations are therefore chosen as kW - 5
   (95, 5, ...): a job started at a window frees its GPUs just before window
   start + kW, so it **occupies exactly k windows**. A duration of exactly kW
   would occupy k + 1 windows, because the release comes just after the window.

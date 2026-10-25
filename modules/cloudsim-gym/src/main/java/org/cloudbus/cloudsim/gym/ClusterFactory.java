@@ -55,6 +55,12 @@ final class ClusterFactory {
 	 * between events (0.01 s) never ends, so the job's GPU task never starts; 0.02 s works.
 	 */
 	static final double MIN_CPU_SECONDS = 0.02;
+	/**
+	 * Shortest GPU run of a job (s), for the same reason: a GPU task of 0.01 s or less never
+	 * reports its end, so its GPUs stay taken until some other event comes (the simulation
+	 * hangs when none does). Found by validation.queueing; trace jobs last at least 1 s.
+	 */
+	static final double MIN_GPU_SECONDS = 0.02;
 
 	private ClusterFactory() {
 	}
@@ -137,7 +143,7 @@ final class ClusterFactory {
 	static List<GpuCloudlet> createCloudlets(Job job, int brokerId, double cpuSeconds) {
 		List<GpuCloudlet> cloudlets = new ArrayList<>(job.numGpus());
 		// One block per SM, each lasting the job's duration
-		long blockLength = (long) (VideoCardTags.NVIDIA_A16_CARD_PE_MIPS * job.duration());
+		long blockLength = (long) (VideoCardTags.NVIDIA_A16_CARD_PE_MIPS * Math.max(job.duration(), MIN_GPU_SECONDS));
 		long length = (long) (GpuHostTags.DUAL_INTEL_XEON_PLATINUM_8380_PE_MIPS * Math.max(cpuSeconds, MIN_CPU_SECONDS));
 		for (int g = 0; g < job.numGpus(); g++) {
 			int id = job.id() * MAX_GPUS_PER_JOB + g;

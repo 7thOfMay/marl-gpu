@@ -77,6 +77,73 @@ def stack(arrays_list, key):
     return np.stack([a[key] for a in arrays_list])
 
 
+def compute_gae(rew, val, done, last, gamma, lam):
+    """GAE advantages; rew, val, done (T, W), last (W,) the value after the last step.
+    done[t] = 1 means the episode ended at step t (no bootstrap through it)."""
+    steps = rew.shape[0]
+    adv = torch.zeros_like(rew)
+    gae = torch.zeros_like(last)
+    for t in reversed(range(steps)):
+        nxt = last if t == steps - 1 else val[t + 1]
+        nonterminal = 1.0 - done[t]
+        delta = rew[t] + gamma * nxt * nonterminal - val[t]
+        gae = delta + gamma * lam * nonterminal * gae
+        adv[t] = gae
+    return adv
+
+
+def clipped_surrogate(ratio, adv, clip):
+    """PPO's clipped policy loss (to minimize)."""
+    return -torch.min(ratio * adv, ratio.clamp(1 - clip, 1 + clip) * adv).mean()
+
+
+def evaluate_actions(policy, flat, idx, k):
+    """The current policy on buffer rows idx: (distribution, log-probability of the stored actions)."""
+    g, s = policy.g, policy.samples_per_env
+    m = len(idx)
+    jb = flat["job"][idx]
+    job_rep = jb[:, None].expand(m, g, *jb.shape[1:]).reshape(m * g, *jb.shape[1:])
+    dist = policy.dist(job_rep, flat["hosts"][idx].reshape(m * g, *flat["hosts"].shape[2:]),
+                       flat["mask"][idx].reshape(m * g, *flat["mask"].shape[2:]),
+                       flat["ctx"][idx].reshape(m * g, -1))
+    return dist, dist.log_prob(flat["act"][idx].reshape(m * s, k)).sum(-1)
+
+
+def ppo_update(policy, critic, vnorm, opt, params, flat, adv_flat, ret_flat, k, hp, bc_weight=0.0,
+               critic_only=False):
+    """PPO epochs on one batch of n steps (flat: buffer keys, leading dim n). hp: clip, ent, vf,
+    epochs, minibatches, max_grad. Returns (policy loss, value loss, entropy) per minibatch."""
+    s = policy.samples_per_env
+    n = len(adv_flat)
+    stats = []
+    for _ in range(hp.epochs):
+        for idx in torch.randperm(n).chunk(hp.minibatches):
+            m = len(idx)
+            jb = flat["job"][idx]
+            dist, new_logp = evaluate_actions(policy, flat, idx, k)
+            ratio = torch.exp(new_logp - flat["logp"][idx].reshape(m * s))
+            a = adv_flat[idx]
+            a = ((a - a.mean()) / (a.std() + 1e-8)).repeat_interleave(s)
+            policy_loss = clipped_surrogate(ratio, a, hp.clip)
+            entropy = dist.entropy().mean()
+            v_pred = critic(jb, flat["sh"][idx], flat["sg"][idx])
+            value_loss = nn.functional.huber_loss(v_pred, vnorm.normalize(ret_flat[idx]))
+            if bc_weight > 0:
+                valid = jb[..., 0].repeat_interleave(s, dim=0) > 0.5
+                bc_loss = nn.functional.cross_entropy(dist.logits[valid], flat["teacher"][idx].reshape(m * s, k)[valid])
+                policy_loss = policy_loss + bc_weight * bc_loss
+            if critic_only:
+                loss = hp.vf * value_loss
+            else:
+                loss = policy_loss - hp.ent * entropy + hp.vf * value_loss
+            opt.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(params, hp.max_grad)
+            opt.step()
+            stats.append((policy_loss.item(), value_loss.item(), entropy.item()))
+    return stats
+
+
 def main():
     args = parse_args()
     torch.manual_seed(args.seed)
@@ -163,53 +230,16 @@ def main():
             _, _, _, _, job = to_tensors(arrays)
             last = vnorm.denormalize(critic(job, torch.as_tensor(stack(arrays, "state_hosts")),
                                             torch.as_tensor(stack(arrays, "state_glob"))))
-        adv = torch.zeros_like(b["rew"])
-        gae = torch.zeros(w)
-        for t in reversed(range(args.steps)):
-            nxt = last if t == args.steps - 1 else b["val"][t + 1]
-            nonterminal = 1.0 - b["done"][t]
-            delta = b["rew"][t] + args.gamma * nxt * nonterminal - b["val"][t]
-            gae = delta + args.gamma * args.lam * nonterminal * gae
-            adv[t] = gae
+        adv = compute_gae(b["rew"], b["val"], b["done"], last, args.gamma, args.lam)
         returns = adv + b["val"]
         vnorm.update(returns.flatten())
 
         n = args.steps * w
         flat = {key: v.reshape(n, *v.shape[2:]) for key, v in b.items()}
         adv_flat, ret_flat = adv.reshape(n), returns.reshape(n)
-        stats = []
         bc_weight = args.bc * args.bc_decay ** (it - 1)
-        for _ in range(args.epochs):
-            for idx in torch.randperm(n).chunk(args.minibatches):
-                m = len(idx)
-                jb = flat["job"][idx]
-                job_rep = jb[:, None].expand(m, g, *jb.shape[1:]).reshape(m * g, *jb.shape[1:])
-                dist = policy.dist(job_rep, flat["hosts"][idx].reshape(m * g, *flat["hosts"].shape[2:]),
-                                   flat["mask"][idx].reshape(m * g, *flat["mask"].shape[2:]),
-                                   flat["ctx"][idx].reshape(m * g, -1))
-                act = flat["act"][idx].reshape(m * s, k)
-                new_logp = dist.log_prob(act).sum(-1)
-                ratio = torch.exp(new_logp - flat["logp"][idx].reshape(m * s))
-                a = adv_flat[idx]
-                a = ((a - a.mean()) / (a.std() + 1e-8)).repeat_interleave(s)
-                policy_loss = -torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a).mean()
-                entropy = dist.entropy().mean()
-                v_pred = critic(jb, flat["sh"][idx], flat["sg"][idx])
-                value_loss = nn.functional.huber_loss(v_pred, vnorm.normalize(ret_flat[idx]))
-                if bc_weight > 0:
-                    valid = jb[..., 0].repeat_interleave(s, dim=0) > 0.5
-                    bc_loss = nn.functional.cross_entropy(dist.logits[valid],
-                                                          flat["teacher"][idx].reshape(m * s, k)[valid])
-                    policy_loss = policy_loss + bc_weight * bc_loss
-                if it <= args.critic_warmup:
-                    loss = args.vf * value_loss
-                else:
-                    loss = policy_loss - args.ent * entropy + args.vf * value_loss
-                opt.zero_grad()
-                loss.backward()
-                nn.utils.clip_grad_norm_(params, args.max_grad)
-                opt.step()
-                stats.append((policy_loss.item(), value_loss.item(), entropy.item()))
+        stats = ppo_update(policy, critic, vnorm, opt, params, flat, adv_flat, ret_flat, k, args, bc_weight,
+                           critic_only=it <= args.critic_warmup)
 
         pl, vl, ent = np.mean(stats, axis=0)
         recent = episodes[-20:]

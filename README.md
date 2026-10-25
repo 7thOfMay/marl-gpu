@@ -111,6 +111,10 @@ marl/
   validation/tier1.py             tier 1: exact optimum, simulator schedules and replayed optimum vs the model
   validation/tier2.py             tier 2: Philly slices, ratio of each policy to CP-SAT and its lower bound
   validation/learned.py           MAPPO / BC checkpoints as policies in tiers 1-2
+  validation/algorithms.py        baselines vs reference implementations; masks, auction, GAE, PPO loss, BC targets
+  validation/learnability.py      the trainer on small instances with a known optimum
+  validation/queueing.py          M/M/1 and M/M/c against an exact FCFS recursion and queueing formulas
+  validation/tier3.py             tier 3: the report's experiments on many slices, with CIs and paired tests
   tests/                          the tier-0 cases as pytest tests
 ```
 
@@ -235,7 +239,11 @@ Run before any experiment; a red check invalidates every result built on top of 
 # tier1/tier2 also run runs/ftbc_prio/best.pt (MAPPO) and runs/bc_prio/best.pt (BC) when present (needs torch);
 # --checkpoints NAME=path ... picks others, --checkpoints with no value runs the baselines only
 .venv/Scripts/python -W ignore -m validation.reward_identity  # return = -(weighted wait) + constant
-.venv/Scripts/python -m pytest tests -q                   # the tier-0 cases as pytest tests
+.venv/Scripts/python -W ignore -m validation.algorithms   # baselines vs their definitions, MAPPO parts (mask, auction, GAE, PPO)
+.venv/Scripts/python -W ignore -m validation.learnability # PPO on small instances with a known optimum (~15 min)
+.venv/Scripts/python -W ignore -m validation.queueing     # M/M/1, M/M/c: exact FCFS recursion and Erlang C / Pollaczek-Khinchine
+.venv/Scripts/python -W ignore -m validation.tier3        # the report's setting on 60 slices per cell: CIs, Wilcoxon (~2 h)
+.venv/Scripts/python -m pytest tests -q                   # the tier-0 cases, the solvers and the algorithm checks as pytest tests
 ```
 
 - **Tier 0** (`validation/tier0/*.yaml`): one or two hosts and 2–5 jobs, with answers computed by hand: queue order (FCFS vs SJF), weights (WSJF vs SJF), fragmentation (BestFit vs WorstFit), the gang invariant (a 5-GPU job on 4-GPU hosts), the capacity invariant, and two vGPUs sharing one pGPU (the regression test of the `isSuitable` fix, plus the original scheduler's behavior). `validation/tier0/README.md` gives the timing model the hand calculations use.
@@ -243,6 +251,10 @@ Run before any experiment; a red check invalidates every result built on top of 
 - **Smith's rule** (`validation/smith.py`): one host, whole-host jobs released at t = 0, where ordering by duration / weight is optimal. On random instances it checks that brute force finds nothing better, that every policy's waits match the window timing model, that no policy beats the optimum, and that the placement-only policies coincide. WSJF-BestFit reaches the optimum on 18 of 20 instances; on the other two, deciding at windows costs 1.2–1.4 s.
 - **1-GPU jobs** (`validation/one_gpu.py`): the six policies that keep arrival order give identical waits, job by job; only SJF and WSJF differ. This is the reason the inference column of the results has ties.
 - **Reward identity** (`validation/reward_identity.py`): with no rejection, −W·K·Σr equals Σ w_j (wait_j − δ_j − 0.01), where δ_j (arrival to the first window) depends only on the arrival time. Maximizing the undiscounted return is therefore exactly minimizing the score; 15/15 episodes match.
+- **Algorithms** (`validation/algorithms.py`): every baseline takes exactly the decisions of a reference written from its definition, on 5,000 random and 2,488 recorded Philly windows; no baseline over-commits a host, and all but FCFS leave no fitting job deferred. For MAPPO: masked pairs have probability exactly 0, the auction combines the agents' scores as specified, the coordinator places a job iff it still fits, behaviour-cloning targets reproduce the teacher's placements, GAE equals its definition, the clipped surrogate has PPO's gradient, and the update recomputes the stored log-probabilities exactly. 41/41.
+- **Learnability** (`validation/learnability.py`): PPO from scratch improves on 6/6 small instances but reaches the optimum on 2/6 (the queue order is a local optimum Smith's order is hard to reach from). Cloned from WSJF and trained by PPO alone, the actor keeps the optimum in 9/9 runs with the report's fine-tuning settings (lr 1e-4, clip 0.1) and loses it in 9/9 with lr 1e-3, 6 of them collapsing to placing no job at all.
+- **Queueing theory** (`validation/queueing.py`): 1-GPU Poisson jobs with exponential run times under FCFS. Every one of 1.2 million jobs starts at the window an FCFS recursion on the grid gives it (10 a window late, behind a release GpuDatacenter noticed up to 0.03 s late), and the mean waits match Pollaczek–Khinchine (M/M/1) and Erlang C (M/M/8, M/M/16 on 4 hosts) within their 95% intervals. This check found two simulator facts the smaller tiers had missed: the GPUs are released 0.140 s after the run, not 0.03 s (the GPU task's 1,024 MB are copied in and out over PCIe 3.0 x16), and a GPU run of 0.01 s or less never ends, so `ClusterFactory` now raises it to 0.02 s. Neither changes a published number: trace jobs last at least 1 s, and no tier-1/2 job's occupancy changes.
+- **Tier 3** (`validation/tier3.py`): the report's setting on 60 test slices per workload and load (1.0, 1.3, 1.6), with bootstrap intervals and Wilcoxon tests. MAPPO is worse than WSJF-BestFit on training workloads at every load (p < 1e-10); on the mixed workload it beats BestFit at loads 1.3 and 1.6 (−153 s and −711 s, p < 0.01) and is level with WSJF-BestFit (difference within ±125 s, not significant), at a lower GPU utilization.
 
 ## Simulation environment
 
