@@ -115,6 +115,15 @@ marl/
   validation/learnability.py      the trainer on small instances with a known optimum
   validation/queueing.py          M/M/1 and M/M/c against an exact FCFS recursion and queueing formulas
   validation/tier3.py             tier 3: the report's experiments on many slices, with CIs and paired tests
+  validation/energy.py            the simulator's energy against the power formulas, recomputed from the schedule
+  cloudsim_gym/traces/models.py   survey of LLM inference / training tasks on an A16 pGPU (roofline, datasheet)
+  cloudsim_gym/traces/openb.py    Alibaba GPU-sharing trace v2023: jobs asking for a share of a GPU, LLM token rates
+  experiments/energy.py           energy vs waiting time of every policy, always-on and power-saving
+  experiments/sharing.py          no-share vs share on the same jobs: wait, energy, tokens per minute
+  experiments/per_server.py       one agent per server (IPPO, MAPPO) on 16-64 hosts
+  fastsim/sim.py                  vectorized window simulator (CloudSim's timing), decentralized power-of-d agents
+  fastsim/validate.py             fastsim against CloudSim, job by job
+  fastsim/scale.py                10^2 to 10^6 server agents with a mean-field context
   tests/                          the tier-0 cases as pytest tests
 ```
 
@@ -170,6 +179,8 @@ sha256sum data/raw/trace-data.tar.gz   # 2037ccf63a725a02be718b0e1aeee6142c90b7f
 .venv/Scripts/python -m cloudsim_gym.traces.philly prepare data/raw/trace-data.tar.gz data/philly_jobs.csv
 ```
 
+**Alibaba GPU v2023** (same repository, folder `cluster-trace-gpu-v2023`): GPU-sharing tasks (ATC'23). Copy `csv/openb_pod_list_default.csv` to `data/openb_pod_list_default.csv`; `experiments.sharing`, `fastsim.validate` and `fastsim.scale` read it.
+
 **Alibaba GPU v2025** (https://github.com/alibaba/clusterdata, folder `cluster-trace-gpu-v2025`, included in that repository's zip): 31 days of online DLRM inference (NSDI'25). Take `disaggregated_DLRM_trace.csv` (2 MB), then run:
 
 ```bash
@@ -223,7 +234,7 @@ print(info["episode_stats"])   # avg_wait, avg_jct, avg_gpu_util, makespan, ener
 env.close()
 ```
 
-To use a trace instead of the synthetic workload, pass `CloudSimGpuEnv(jobs=table)`, where `table` has shape `(N, 6)` with columns `[arrival_s, num_gpus, sms, mem_mb, duration_s, priority]`. A `(N, 5)` table gives every job priority 1.
+To use a trace instead of the synthetic workload, pass `CloudSimGpuEnv(jobs=table)`, where `table` has shape `(N, 8)` with columns `[arrival_s, num_gpus, sms, mem_mb, duration_s, priority, cpu_cores, ram_mb]`; `sms` and `mem_mb` are per GPU, `cpu_cores` and `ram_mb` are the whole job's VM. A `(N, 6)` table gets 4 cores and 16 GB of RAM per GPU (`cloudsim_gym.env.with_resources`), and a `(N, 5)` table also gives every job priority 1.
 
 ## Validation
 
@@ -243,7 +254,9 @@ Run before any experiment; a red check invalidates every result built on top of 
 .venv/Scripts/python -W ignore -m validation.learnability # PPO on small instances with a known optimum (~15 min)
 .venv/Scripts/python -W ignore -m validation.queueing     # M/M/1, M/M/c: exact FCFS recursion and Erlang C / Pollaczek-Khinchine
 .venv/Scripts/python -W ignore -m validation.tier3        # the report's setting on 60 slices per cell: CIs, Wilcoxon (~2 h)
-.venv/Scripts/python -m pytest tests -q                   # the tier-0 cases, the solvers and the algorithm checks as pytest tests
+.venv/Scripts/python -W ignore -m validation.energy       # energy = power formulas recomputed from the schedule (48 episodes)
+.venv/Scripts/python -W ignore -m fastsim.validate        # fastsim reproduces CloudSim's waits job by job
+.venv/Scripts/python -m pytest tests -q                   # the tier-0 cases, the solvers, the algorithm checks and fastsim as pytest tests
 ```
 
 - **Tier 0** (`validation/tier0/*.yaml`): one or two hosts and 2–5 jobs, with answers computed by hand: queue order (FCFS vs SJF), weights (WSJF vs SJF), fragmentation (BestFit vs WorstFit), the gang invariant (a 5-GPU job on 4-GPU hosts), the capacity invariant, and two vGPUs sharing one pGPU (the regression test of the `isSuitable` fix, plus the original scheduler's behavior). `validation/tier0/README.md` gives the timing model the hand calculations use.
@@ -254,6 +267,8 @@ Run before any experiment; a red check invalidates every result built on top of 
 - **Algorithms** (`validation/algorithms.py`): every baseline takes exactly the decisions of a reference written from its definition, on 5,000 random and 2,488 recorded Philly windows; no baseline over-commits a host, and all but FCFS leave no fitting job deferred. For MAPPO: masked pairs have probability exactly 0, the auction combines the agents' scores as specified, the coordinator places a job iff it still fits, behaviour-cloning targets reproduce the teacher's placements, GAE equals its definition, the clipped surrogate has PPO's gradient, and the update recomputes the stored log-probabilities exactly. 41/41.
 - **Learnability** (`validation/learnability.py`): PPO from scratch improves on 6/6 small instances but reaches the optimum on 2/6 (the queue order is a local optimum Smith's order is hard to reach from). Cloned from WSJF and trained by PPO alone, the actor keeps the optimum in 9/9 runs with the report's fine-tuning settings (lr 1e-4, clip 0.1) and loses it in 9/9 with lr 1e-3, 6 of them collapsing to placing no job at all.
 - **Queueing theory** (`validation/queueing.py`): 1-GPU Poisson jobs with exponential run times under FCFS. Every one of 1.2 million jobs starts at the window an FCFS recursion on the grid gives it (10 a window late, behind a release GpuDatacenter noticed up to 0.03 s late), and the mean waits match Pollaczek–Khinchine (M/M/1) and Erlang C (M/M/8, M/M/16 on 4 hosts) within their 95% intervals. This check found two simulator facts the smaller tiers had missed: the GPUs are released 0.140 s after the run, not 0.03 s (the GPU task's 1,024 MB are copied in and out over PCIe 3.0 x16), and a GPU run of 0.01 s or less never ends, so `ClusterFactory` now raises it to 0.02 s. Neither changes a published number: trace jobs last at least 1 s, and no tier-1/2 job's occupancy changes.
+- **Energy** (`validation/energy.py`): GPUCloudSim adds P(t)·Δ every scheduling interval, with 118 W + 515 W × (cores held / 80) per host and 12.5 W + 50 W × (busy SMs / 10) per A16 pGPU. Recomputed from the placements, start and finish times, the formula matches the simulator on 48/48 episodes, with idle hosts powered or off (`powerSaving`) and idle pGPUs powered or gated (`gpuPowerGate`). A GPU task's SMs compute between two 0.065 s PCIe copies.
+- **fastsim** (`fastsim/validate.py`): the vectorized simulator (which tracks each job's CPU cores and RAM like CloudSim) gives every job the same wait as CloudSim (within 0.05 s) for 5 baselines on Philly and GPU-sharing slices, 5,022/5,022 jobs, once it reproduces three CloudSim details: a job arriving exactly at a window waits for the next one, the baselines compare float32 fractions, and CloudSim applies a window's decisions in queue order.
 - **Tier 3** (`validation/tier3.py`): the report's setting on 60 test slices per workload and load (1.0, 1.3, 1.6), with bootstrap intervals and Wilcoxon tests. MAPPO is worse than WSJF-BestFit on training workloads at every load (p < 1e-10); on the mixed workload it beats BestFit at loads 1.3 and 1.6 (−153 s and −711 s, p < 0.01) and is level with WSJF-BestFit (difference within ±125 s, not significant), at a lower GPU utilization.
 
 ## Simulation environment
@@ -261,11 +276,11 @@ Run before any experiment; a red check invalidates every result built on top of 
 | Component | Value |
 |---|---|
 | Host | Dual Xeon 8380 with `cardsPerHost` × NVIDIA A16 (each card: 4 pGPUs × 10 SMs, 16 GB) |
-| Job | 1 VM + N vGPUs (space-shared: each owns its SMs and memory) + N GPU tasks in parallel; a job ends when its last task ends |
+| Job | 1 VM (its own CPU cores and RAM, or 4 cores and 16 GB per GPU) + N vGPUs (space-shared: each owns its SMs and memory) + N GPU tasks in parallel; a job ends when its last task ends |
 | Synthetic workload | Poisson arrivals; profiles 2 SM/4 GB (50%), 5 SM/8 GB (30%), 10 SM/16 GB (20%); log-uniform durations of 60–1,800 s |
 | Decision epoch | Every `placementWindow` seconds (default 10) while jobs are waiting |
 | Job priority | A weight per job: 0.5 (low), 1 (normal) or 2 (high); it weighs the job's waiting time in the reward and in the score |
-| Observation | `hosts (H×5)`, `queue (K×7)` (including the job's priority), `mask (K×H)`, `stats (15)`; the mask is 1 when **all** of a job's vGPUs fit on the host |
+| Observation | `hosts (H×5)`, `queue (K×7)` (including the job's priority), `mask (K×H)`, `stats (15)`; the mask is 1 when **all** of a job's vGPUs and its VM's CPU and RAM fit on the host. Two more arrays, `host_ram (H)` and `demand (K×2)` (CPU and RAM of each queued job), are not agent features: the baselines use them to track CPU and RAM within a window |
 | Action | `MultiDiscrete([H+2]*K)`: host `0..H-1`, `H` = wait, `H+1` = reject |
 | Reward | −(priority-weighted waiting time accrued in the window) / (window · K) − 10 · rejected jobs; summed over an episode, this is minus the total weighted waiting time |
 | Termination | When every job has finished or been rejected; a job waiting longer than `maxWait` is rejected |
@@ -290,7 +305,7 @@ Configuration keys (see `GymConfig.java`): `numHosts`, `cardsPerHost`, `numJobs`
 - `training`: Philly slices only.
 - `mixed`: a Philly slice plus inference jobs spread over the same span; inference brings `--inference-share` (default 0.3) of the target load. When a Philly slice is too light to reach its share, inference jobs make up the difference, so the total load stays on target.
 - `inference`: Alibaba 2025 inference jobs only. Every job takes 1 GPU, so the host choice does not matter; only the queue order does.
-- Inference jobs come from the Alibaba 2025 GPU instances: each of the 4,263 instances created during the trace becomes a 1-GPU job with priority 2 (latency-sensitive); its run time is deletion − scheduling time, censored at the trace end for the 24.5% still alive, and capped at 12 h. The 31 days are split by time: train days 0–21, validation 21–24, test 24–31.
+- Inference jobs come from the Alibaba 2025 GPU instances: each of the 4,263 instances created during the trace becomes a 1-GPU job with priority 2 (latency-sensitive) and the instance's own CPU and RAM request (median 8 cores, 40 GB; rerun `traces.alibaba2025 prepare` on a CSV prepared before these columns existed); its run time is deletion − scheduling time, censored at the trace end for the 24.5% still alive, and capped at 12 h. The 31 days are split by time: train days 0–21, validation 21–24, test 24–31.
 
 ## Multi-agent RL
 
@@ -317,6 +332,16 @@ Configuration keys (see `GymConfig.java`): `numHosts`, `cardsPerHost`, `numJobs`
 - A global agent picks a pool; a local agent picks the GPU within the pool.
 - The global agent's reward includes the local agent's reward.
 - Each agent's critic receives only information from its local neighborhood.
+
+## After the advisor's feedback
+
+The advisor asked for energy as a criterion, GPU sharing (the leftover capacity of each GPU) with tokens per minute, a survey of the models such a data center hosts, agents working per server, and many agents. Results (details and Vietnamese write-up in `docs/`, not in this repository):
+
+- **Energy** (`experiments.energy`, 16 hosts, load 1.3): with every host always on, energy is static power × makespan plus a fixed amount of work, so policies differ only through the makespan. With idle hosts off and idle pGPUs gated, energy falls 32–34% (training) and 12–16% (mixed); WSJF-BestFit has both the lowest wait and the lowest energy, MAPPO uses 3–5% more (p < 0.001).
+- **Survey** (`cloudsim_gym.traces.models`): 0.5–3B models need 2–6 of a pGPU's 10 SMs to serve 50 tokens/s; 7–14B models fit in INT8/INT4.
+- **Sharing** (`experiments.sharing`, Alibaba 2023 tasks with their GPU share, CPU and RAM; 44% of 1-GPU tasks ask for part of a GPU): at load ≥ 1.0, giving each job its share instead of whole pGPUs cuts the weighted wait by 18–36% and energy by 6–7%, and raises tokens per minute by 1–5%. The gain is capped by the CPU: a 1-GPU task asks for 10 cores (median), and while sharing, a fifth of the hosts have run out of cores with two or more GPUs' worth of SMs left (the fragmentation Prism, NSDI'25, describes). With the jobs' CPU set to the old fixed 4 cores per GPU the same experiment gave 40–75%.
+- **Per-server agents** (`experiments.per_server`): one agent per host, with a decentralized critic (`--critic local`, IPPO) or MAPPO's, does not beat WSJF-BestFit on the test slices (16 hosts: +64 s for IPPO); IPPO matches or beats MAPPO, and every actor, trained on 16 hosts, falls further behind on larger clusters (64 hosts: +200 to +303 s).
+- **Up to a million agents** (`fastsim.scale`): with each job asking 4 random servers that score it from their own state and a mean-field summary, the wait does not grow from 10^4 to 10^6 agents, and a 60 s window takes about 2.7 s at 10^6 servers with the learned actor; the heuristic "fullest of 4" is still the best scorer.
 
 ## Technical notes
 

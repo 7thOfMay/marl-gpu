@@ -136,3 +136,24 @@ class ValueNorm(nn.Module):
     def denormalize(self, x):
         mean, std = self._stats()
         return x * std + mean
+
+
+class LocalCritic(nn.Module):
+    """Decentralized critic (IPPO / DTDE-style): each agent's value from its own view only,
+    the queue, its hosts and its context (own-group mean, mean of the other groups, global
+    scalars), with no access to the other agents' hosts. One value per (env, agent)."""
+
+    def __init__(self, job_dim, host_dim, ctx_dim, hidden=128):
+        super().__init__()
+        self.job = mlp(job_dim, hidden, hidden, 1)
+        self.host = mlp(host_dim, hidden, hidden, 1)
+        self.head = mlp(3 * hidden + ctx_dim, hidden, 1)
+
+    def forward(self, job, hosts, ctx):
+        """job (B,K,J), hosts (B,Hg,F), ctx (B,C) -> value (B,), B = envs x agents."""
+        valid = job[..., :1]
+        ej = self.job(job) * valid
+        n = valid.sum(dim=1).clamp(min=1)
+        eh = self.host(hosts)
+        return self.head(torch.cat([ej.sum(dim=1) / n, eh.mean(dim=1), eh.max(dim=1).values, ctx],
+                                   dim=-1)).squeeze(-1)

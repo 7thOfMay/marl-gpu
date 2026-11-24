@@ -11,6 +11,13 @@ package org.cloudbus.cloudsim.gym;
  * @param memMb    GPU memory of each vGPU (MB, up to 16384 on an A16)
  * @param duration GPU time when running alone (s)
  * @param priority weight of the job's waiting time (e.g. 0.5 low, 1 normal, 2 high)
+ * @param cpuCores CPU cores of the job's VM (the whole job, not per GPU)
+ * @param ramMb    RAM of the job's VM (MB, the whole job)
  */
-public record Job(int id, double arrival, int numGpus, int sms, int memMb, double duration, double priority) {
+public record Job(int id, double arrival, int numGpus, int sms, int memMb, double duration, double priority,
+		int cpuCores, int ramMb) {
+
+	/** CPU cores and RAM per GPU of a job whose table gives none (the earlier fixed VM size). */
+	public static final int DEFAULT_CORES_PER_GPU = 4;
+	public static final int DEFAULT_RAM_MB_PER_GPU = 16 * 1024;
 }

@@ -10,6 +10,10 @@ Observation (dict):
                    priority/2 (priorities 0.5 low, 1 normal, 2 high)
     mask   (K, H)  1 if all vGPUs of queue slot k fit on host h right now
     stats  (15,)   raw header, see HEADER_FIELDS
+    host_ram (H,)  free RAM fraction of each host (the free CPU is hosts[:, 3])
+    demand (K, 2)  CPU cores and RAM of each queued job's VM, as fractions of a host's
+The last two are not agent features: schedulers use them to track CPU and RAM
+while placing several jobs in one window (capacity.Capacity).
 
 Action: one integer per queue slot, MultiDiscrete([H + 2] * K):
     0..H-1 -> place on that host, H -> defer (keep waiting), H + 1 -> reject.
@@ -37,7 +41,25 @@ HEADER_FIELDS = (
 )
 HOST_FEATURES = 5
 JOB_FEATURES = 7
-JOB_COLUMNS = 6
+JOB_COLUMNS = 8
+HOST_RES, JOB_RES = 1, 2
+# A job table without CPU and RAM columns gets the earlier fixed VM size per GPU
+DEFAULT_CORES_PER_GPU, DEFAULT_RAM_MB_PER_GPU = 4, 16 * 1024
+HOST_CORES, HOST_RAM_MB = 80, 512 * 1024
+
+
+def with_resources(table: np.ndarray) -> np.ndarray:
+    """A job table with the CPU-cores and RAM columns: (N, 5) gets priority 1, and (N, 5/6) gets
+    4 cores and 16 GB of RAM per GPU (the VM size used before tables could give their own)."""
+    table = np.asarray(table, dtype=np.float64)
+    if table.ndim != 2 or table.shape[1] not in (5, 6, 8):
+        raise ValueError("jobs must have shape (N, 6) [arrival_s, num_gpus, sms, mem_mb, duration_s, priority] "
+                         "or (N, 8) with cpu_cores and ram_mb of the whole job")
+    if table.shape[1] == 5:
+        table = np.column_stack([table, np.ones(len(table))])
+    if table.shape[1] == 6:
+        table = np.column_stack([table, DEFAULT_CORES_PER_GPU * table[:, 1], DEFAULT_RAM_MB_PER_GPU * table[:, 1]])
+    return table
 
 JAVA_DEFER = -1
 JAVA_REJECT = -2
@@ -76,10 +98,11 @@ class CloudSimGpuEnv(gym.Env):
     ):
         """
         config: GymConfig keys (numHosts, numJobs, queueSize, placementWindow, maxWait, ...).
-        jobs:   optional (N, 6) table [arrival_s, num_gpus, sms, mem_mb, duration_s, priority]
-                replacing the synthetic workload, e.g. a preprocessed Philly trace. A job's
-                num_gpus vGPUs (sms SMs and mem_mb MB each) are placed on one host at once.
-                An (N, 5) table gets priority 1 for every job.
+        jobs:   optional (N, 8) table [arrival_s, num_gpus, sms, mem_mb, duration_s, priority,
+                cpu_cores, ram_mb] replacing the synthetic workload, e.g. a preprocessed trace. A
+                job's num_gpus vGPUs (sms SMs and mem_mb MB of GPU memory each) and its VM (cpu_cores
+                cores, ram_mb MB, for the whole job) are placed on one host at once. An (N, 6)
+                table gets 4 cores and 16 GB per GPU, an (N, 5) one also priority 1.
         port:   connect to a running GymServer instead of launching a JVM.
         reward: per step, -wait_weight * (job-seconds waited) / (window * queueSize)
                 + util_weight * (pGPU-seconds used) / window - penalties; summed over an
@@ -105,8 +128,11 @@ class CloudSimGpuEnv(gym.Env):
         if jobs is not None:
             self.load_jobs(jobs)
 
-        self.num_hosts, self.queue_size, header, host_f, job_f, self.pgpus_per_host = list(self.sim.spec())
-        assert (header, host_f, job_f) == (len(HEADER_FIELDS), HOST_FEATURES, JOB_FEATURES), "Java/Python layout mismatch"
+        spec = list(self.sim.spec())
+        assert len(spec) == 8, "Java/Python layout mismatch: rebuild the jar (mvn -DskipTests install)"
+        self.num_hosts, self.queue_size, header, host_f, job_f, self.pgpus_per_host, host_r, job_r = spec
+        assert (header, host_f, job_f, host_r, job_r) == (len(HEADER_FIELDS), HOST_FEATURES, JOB_FEATURES,
+                                                          HOST_RES, JOB_RES), "Java/Python layout mismatch"
         self.window = float(self.config.get("placementWindow", 10))
 
         self.wait_weight = wait_weight
@@ -121,6 +147,8 @@ class CloudSimGpuEnv(gym.Env):
             "queue": spaces.Box(0.0, np.inf, (k, JOB_FEATURES), np.float32),
             "mask": spaces.MultiBinary((k, h)),
             "stats": spaces.Box(-np.inf, np.inf, (len(HEADER_FIELDS),), np.float64),
+            "host_ram": spaces.Box(0.0, 1.0, (h,), np.float32),
+            "demand": spaces.Box(0.0, np.inf, (k, JOB_RES), np.float32),
         })
         self.action_space = spaces.MultiDiscrete([h + 2] * k)
         self.defer_action = h
@@ -133,12 +161,7 @@ class CloudSimGpuEnv(gym.Env):
         if jobs is None:
             self.sim.loadJobs(None)
             return
-        table = np.asarray(jobs, dtype=np.float64)
-        if table.ndim == 2 and table.shape[1] == JOB_COLUMNS - 1:
-            table = np.column_stack([table, np.ones(len(table))])
-        if table.ndim != 2 or table.shape[1] != JOB_COLUMNS:
-            raise ValueError("jobs must have shape (N, 6): arrival_s, num_gpus, sms, mem_mb, duration_s, priority")
-        table = np.ascontiguousarray(table, dtype="<f8")
+        table = np.ascontiguousarray(with_resources(jobs), dtype="<f8")
         self.sim.loadJobs(table.tobytes())
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
@@ -191,11 +214,17 @@ class CloudSimGpuEnv(gym.Env):
         queue = data[offset:offset + k * JOB_FEATURES].reshape(k, JOB_FEATURES)
         offset += k * JOB_FEATURES
         mask = data[offset:offset + k * h].reshape(k, h)
+        offset += k * h
+        host_ram = data[offset:offset + h * HOST_RES].reshape(h)
+        offset += h * HOST_RES
+        demand = data[offset:offset + k * JOB_RES].reshape(k, JOB_RES)
         obs = {
             "hosts": hosts.astype(np.float32),
             "queue": queue.astype(np.float32),
             "mask": mask.astype(np.int8),
             "stats": data[:n_header].copy(),
+            "host_ram": host_ram.astype(np.float32),
+            "demand": demand.astype(np.float32),
         }
         return obs, header
 

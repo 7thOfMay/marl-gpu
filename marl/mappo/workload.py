@@ -22,6 +22,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from cloudsim_gym.env import with_resources
 from cloudsim_gym.traces import philly
 
 DEFAULT_CSV = Path(__file__).resolve().parents[1] / "data" / "philly_jobs.csv"
@@ -186,7 +187,8 @@ class MixedSlices:
         span = max(float(train[:, 0].max()), 3600.0)
         train_load = float((train[:, 1] * np.minimum(train[:, 4], span)).sum() / (span * self.num_pgpus))
         infer, iinfo = self.inference.table(rng, period, max(target - train_load, target * self.share), span=span)
-        table = np.concatenate([train, infer])
+        # Philly gives no CPU or RAM (default VM size); the inference jobs bring theirs
+        table = np.concatenate([with_resources(train), with_resources(infer)])
         table = table[np.argsort(table[:, 0], kind="stable")]
         return table, dict(info, **iinfo, training_jobs=len(train), jobs=len(table),
                            load=effective_load(table, self.num_pgpus))

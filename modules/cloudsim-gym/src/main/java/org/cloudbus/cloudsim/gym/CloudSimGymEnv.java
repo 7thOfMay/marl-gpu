@@ -48,7 +48,11 @@ import org.cloudbus.cloudsim.gpu.placement.GpuDatacenterBrokerEx;
  * queue   [K x JOB_F]    valid, gpus/pgpusPerHost, smFrac, memFrac, duration/maxDuration, wait/maxWait,
  *                        priority/PRIORITY_SCALE
  * mask    [K x H]        1 if all vGPUs of queue slot k fit on host h now
+ * hostRes [H x HOST_RES] freeRamFrac (the free CPU is hosts' freeCpuFrac)
+ * jobRes  [K x JOB_RES]  cpuFrac, ramFrac: the job VM's cores and RAM over a host's
  * </pre>
+ * <p>The last two sections are not agent features; schedulers use them to track CPU and RAM
+ * while placing several jobs in one window.</p>
  * <p>The action of slot k is a host index, -1 (defer) or -2 (reject).</p>
  *
  * <p>CloudSim keeps its state in static fields, so one JVM runs one episode
@@ -59,6 +63,8 @@ public class CloudSimGymEnv implements RLGpuDatacenter.PlacementAgent {
 	public static final int HEADER = 15;
 	public static final int HOST_FEATURES = 5;
 	public static final int JOB_FEATURES = 7;
+	public static final int HOST_RES = 1;
+	public static final int JOB_RES = 2;
 	/** Priorities are divided by this in the observation (2 = the highest of 0.5 / 1 / 2). */
 	public static final double PRIORITY_SCALE = 2;
 
@@ -95,9 +101,10 @@ public class CloudSimGymEnv implements RLGpuDatacenter.PlacementAgent {
 		return cfg.cardsPerHost * cfg.pgpusPerCard;
 	}
 
-	/** {H, K, HEADER, HOST_FEATURES, JOB_FEATURES, pGPUs per host}. */
+	/** {H, K, HEADER, HOST_FEATURES, JOB_FEATURES, pGPUs per host, HOST_RES, JOB_RES}. */
 	public int[] spec() {
-		return new int[] { cfg.numHosts, cfg.queueSize, HEADER, HOST_FEATURES, JOB_FEATURES, pgpusPerHost() };
+		return new int[] { cfg.numHosts, cfg.queueSize, HEADER, HOST_FEATURES, JOB_FEATURES, pgpusPerHost(), HOST_RES,
+				JOB_RES };
 	}
 
 	/** Aborts the running episode, if any, and starts a new one. */
@@ -244,7 +251,8 @@ public class CloudSimGymEnv implements RLGpuDatacenter.PlacementAgent {
 
 	private byte[] encode(boolean done) {
 		int h = cfg.numHosts, k = cfg.queueSize;
-		ByteBuffer buf = ByteBuffer.allocate(Double.BYTES * (HEADER + h * HOST_FEATURES + k * JOB_FEATURES + k * h))
+		ByteBuffer buf = ByteBuffer.allocate(
+				Double.BYTES * (HEADER + h * HOST_FEATURES + k * JOB_FEATURES + k * h + h * HOST_RES + k * JOB_RES))
 				.order(ByteOrder.LITTLE_ENDIAN);
 		double clock = done ? endClock : CloudSim.clock();
 
@@ -312,6 +320,19 @@ public class CloudSimGymEnv implements RLGpuDatacenter.PlacementAgent {
 			GpuVm vm = i < queue.size() ? queue.get(i) : null;
 			for (Host host : hosts) {
 				buf.putDouble(vm != null && fits(vm, host) ? 1 : 0);
+			}
+		}
+		for (Host host : hosts) {
+			buf.putDouble((double) host.getGuestRamProvisioner().getAvailableRam() / host.getRam());
+		}
+		for (int i = 0; i < k; i++) {
+			if (i < queue.size()) {
+				Job job = jobs.get(queue.get(i).getId());
+				buf.putDouble((double) job.cpuCores() / ClusterFactory.HOST_CORES);
+				buf.putDouble((double) job.ramMb() / ClusterFactory.HOST_RAM_MB);
+			} else {
+				buf.putDouble(0);
+				buf.putDouble(0);
 			}
 		}
 		return buf.array();
@@ -391,6 +412,18 @@ public class CloudSimGymEnv implements RLGpuDatacenter.PlacementAgent {
 			waits.append(waits.length() == 0 ? "" : ", ").append(
 					String.format(Locale.ROOT, "%.3f", done ? start[job.id()] - job.arrival() : cfg.maxWait));
 		}
+		// Start and finish of every job, -1 for a rejected one: token accounting and per-job checks
+		StringBuilder starts = new StringBuilder(), finishes = new StringBuilder();
+		for (Job job : jobs) {
+			boolean done = returned[job.id()] == job.numGpus();
+			starts.append(starts.length() == 0 ? "" : ", ")
+					.append(String.format(Locale.ROOT, "%.3f", done ? start[job.id()] : -1.0));
+			finishes.append(finishes.length() == 0 ? "" : ", ")
+					.append(String.format(Locale.ROOT, "%.3f", done ? finish[job.id()] : -1.0));
+		}
+		double cpuEnergy = datacenter.getHostCpuEnergyMap().values().stream().mapToDouble(Double::doubleValue).sum();
+		double gpuEnergy = datacenter.getHostVideoCardEnergyMap().values().stream()
+				.flatMap(m -> m.values().stream()).mapToDouble(Double::doubleValue).sum();
 		InvariantChecker inv = datacenter.getInvariants();
 		String invariants = inv == null ? "null"
 				: String.format(Locale.ROOT, "{\"checks\": %d, \"violations\": %d, \"messages\": [%s]}", inv.getChecks(),
@@ -400,9 +433,10 @@ public class CloudSimGymEnv implements RLGpuDatacenter.PlacementAgent {
 				"{\"jobs\": %d, \"completed\": %d, \"rejected\": %d, \"invalid_actions\": %d, \"makespan\": %.3f, "
 						+ "\"avg_wait\": %.3f, \"avg_gpu_weighted_wait\": %.3f, \"avg_priority_weighted_wait\": %.3f, "
 						+ "\"weighted_score\": %.3f, \"wait_by_priority\": {%s}, \"avg_jct\": %.3f, \"avg_gpu_util\": %.5f, "
-						+ "\"energy_j\": %.1f, \"waits\": [%s], \"invariants\": %s}",
+						+ "\"energy_j\": %.1f, \"energy_cpu_j\": %.1f, \"energy_gpu_j\": %.1f, \"waits\": [%s], "
+						+ "\"starts\": [%s], \"finishes\": [%s], \"invariants\": %s}",
 				jobs.size(), completed, datacenter.getRejected(), datacenter.getInvalidActions(), endClock, avgWait,
 				avgGpuWait, avgWeightedWait, weightedScore, levels, avgJct, avgUtil, datacenter.getConsumedEnergy(),
-				waits, invariants);
+				cpuEnergy, gpuEnergy, waits, starts, finishes, invariants);
 	}
 }

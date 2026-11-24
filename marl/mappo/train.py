@@ -27,7 +27,7 @@ from cloudsim_gym.env import HOST_FEATURES
 from cloudsim_gym.marl_env import JOB_DIM, GpuClusterMAEnv
 
 from .evaluate import baseline_results, env_config, run_actor, summarize, to_tensors, with_score
-from .model import Actor, Critic, MultiAgentPolicy, ValueNorm
+from .model import Actor, Critic, LocalCritic, MultiAgentPolicy, ValueNorm
 from .vec_env import VecEnv
 from .workload import EVAL_LOAD, VAL, WORKLOADS, make_slices
 
@@ -68,6 +68,9 @@ def parse_args():
                    help="weight of a cross-entropy loss towards --teacher's actions on the visited states")
     p.add_argument("--bc-decay", type=float, default=1.0, help="multiply --bc by this every iteration")
     p.add_argument("--teacher", default="WSJF-BestFit")
+    p.add_argument("--critic", choices=("central", "local"), default="central",
+                   help="central: MAPPO's critic on the global state; local: one value per agent from its own "
+                        "view only (IPPO / decentralized training), the agents' values averaged into the baseline")
     p.add_argument("--critic-warmup", type=int, default=0,
                    help="iterations at the start that update only the critic (useful with --init)")
     return p.parse_args()
@@ -109,10 +112,25 @@ def evaluate_actions(policy, flat, idx, k):
     return dist, dist.log_prob(flat["act"][idx].reshape(m * s, k)).sum(-1)
 
 
+def make_value_fn(critic, kind, groups):
+    """One value per env step from either critic: value(job, hosts, ctx, state_hosts, state_glob), where
+    hosts and ctx are flattened over (env, agent). The local critic's per-agent values are averaged:
+    the agents share one reward, so each agent's value estimates the same return from its own view."""
+    if kind == "central":
+        return lambda job, hosts, ctx, sh, sg: critic(job, sh, sg)
+
+    def local(job, hosts, ctx, sh, sg):
+        b = job.shape[0]
+        job_rep = job[:, None].expand(b, groups, *job.shape[1:]).reshape(b * groups, *job.shape[1:])
+        return critic(job_rep, hosts, ctx).view(b, groups).mean(dim=1)
+    return local
+
+
 def ppo_update(policy, critic, vnorm, opt, params, flat, adv_flat, ret_flat, k, hp, bc_weight=0.0,
                critic_only=False):
-    """PPO epochs on one batch of n steps (flat: buffer keys, leading dim n). hp: clip, ent, vf,
-    epochs, minibatches, max_grad. Returns (policy loss, value loss, entropy) per minibatch."""
+    """PPO epochs on one batch of n steps (flat: buffer keys, leading dim n). critic: a value function
+    from make_value_fn. hp: clip, ent, vf, epochs, minibatches, max_grad. Returns (policy loss, value
+    loss, entropy) per minibatch."""
     s = policy.samples_per_env
     n = len(adv_flat)
     stats = []
@@ -126,7 +144,9 @@ def ppo_update(policy, critic, vnorm, opt, params, flat, adv_flat, ret_flat, k, 
             a = ((a - a.mean()) / (a.std() + 1e-8)).repeat_interleave(s)
             policy_loss = clipped_surrogate(ratio, a, hp.clip)
             entropy = dist.entropy().mean()
-            v_pred = critic(jb, flat["sh"][idx], flat["sg"][idx])
+            g = policy.g
+            v_pred = critic(jb, flat["hosts"][idx].reshape(m * g, *flat["hosts"].shape[2:]),
+                            flat["ctx"][idx].reshape(m * g, -1), flat["sh"][idx], flat["sg"][idx])
             value_loss = nn.functional.huber_loss(v_pred, vnorm.normalize(ret_flat[idx]))
             if bc_weight > 0:
                 valid = jb[..., 0].repeat_interleave(s, dim=0) > 0.5
@@ -164,7 +184,11 @@ def main():
     g, k, w = spec["groups"], spec["queue"], args.workers
     dims = {"actor": (JOB_DIM, HOST_FEATURES, spec["ctx_dim"], args.hidden),
             "critic": (JOB_DIM, HOST_FEATURES, spec["state_dim"])}
-    actor, critic, vnorm = Actor(*dims["actor"]), Critic(*dims["critic"]), ValueNorm()
+    if args.critic == "local":
+        dims["critic"] = (JOB_DIM, HOST_FEATURES, spec["ctx_dim"])
+    actor, vnorm = Actor(*dims["actor"]), ValueNorm()
+    critic = LocalCritic(*dims["critic"]) if args.critic == "local" else Critic(*dims["critic"])
+    value_fn = make_value_fn(critic, args.critic, g)
     if args.init:
         init = torch.load(args.init, weights_only=False)
         if tuple(init["dims"]["actor"]) != dims["actor"]:
@@ -204,7 +228,7 @@ def main():
                 dist = policy.dist(job_rep, hosts, mask, ctx)
                 act = dist.sample()
                 logp = dist.log_prob(act).sum(-1)
-                value = vnorm.denormalize(critic(job, sh, sg))
+                value = vnorm.denormalize(value_fn(job, hosts, ctx, sh, sg))
             results = vec.step(act.view(policy.action_shape(w, k)).numpy())
             for key, x in (("job", job), ("hosts", hosts.view(w, g, *hosts.shape[1:])),
                            ("mask", mask.view(w, g, *mask.shape[1:])), ("ctx", ctx.view(w, g, -1)), ("sh", sh),
@@ -227,9 +251,9 @@ def main():
 
         b = {key: torch.stack(v) for key, v in buf.items()}  # leading dims (T, W)
         with torch.no_grad():
-            _, _, _, _, job = to_tensors(arrays)
-            last = vnorm.denormalize(critic(job, torch.as_tensor(stack(arrays, "state_hosts")),
-                                            torch.as_tensor(stack(arrays, "state_glob"))))
+            _, hosts_l, _, ctx_l, job = to_tensors(arrays)
+            last = vnorm.denormalize(value_fn(job, hosts_l, ctx_l, torch.as_tensor(stack(arrays, "state_hosts")),
+                                              torch.as_tensor(stack(arrays, "state_glob"))))
         adv = compute_gae(b["rew"], b["val"], b["done"], last, args.gamma, args.lam)
         returns = adv + b["val"]
         vnorm.update(returns.flatten())
@@ -238,7 +262,7 @@ def main():
         flat = {key: v.reshape(n, *v.shape[2:]) for key, v in b.items()}
         adv_flat, ret_flat = adv.reshape(n), returns.reshape(n)
         bc_weight = args.bc * args.bc_decay ** (it - 1)
-        stats = ppo_update(policy, critic, vnorm, opt, params, flat, adv_flat, ret_flat, k, args, bc_weight,
+        stats = ppo_update(policy, value_fn, vnorm, opt, params, flat, adv_flat, ret_flat, k, args, bc_weight,
                            critic_only=it <= args.critic_warmup)
 
         pl, vl, ent = np.mean(stats, axis=0)

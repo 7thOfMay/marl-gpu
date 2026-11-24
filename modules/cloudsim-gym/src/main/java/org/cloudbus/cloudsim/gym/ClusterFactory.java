@@ -45,10 +45,15 @@ import org.cloudbus.cloudsim.provisioners.RamProvisionerSimple;
  */
 final class ClusterFactory {
 
-	/** CPU side of a job VM. */
-	private static final int VM_PES = 4;
-	private static final int VM_RAM_MB = 16 * 1024;
-	private static final long VM_BW = 125;
+	/** CPU cores and RAM of a host; a job's VM asks for its own (Job.cpuCores, Job.ramMb). */
+	static final int HOST_CORES = GpuHostTags.DUAL_INTEL_XEON_PLATINUM_8380_NUM_PES;
+	static final int HOST_RAM_MB = GpuHostTags.DUAL_INTEL_XEON_PLATINUM_8380_RAM;
+	/**
+	 * Network bandwidth of a job VM (MB/s). It was 125, which with the host's 3,125 MB/s capped a host at
+	 * 25 jobs, a limit the network is not modelled well enough to justify; 1 MB/s keeps the check
+	 * without ever binding (no job set had more than 20 VMs on a host before, so no result changes).
+	 */
+	private static final long VM_BW = 1;
 	private static final long VM_IMAGE_MB = 10 * 1024;
 	/**
 	 * Shortest CPU phase of a job (s). A CPU phase shorter than CloudSim's minimum time
@@ -76,9 +81,11 @@ final class ClusterFactory {
 		LinkedList<Storage> storageList = new LinkedList<>();
 		DatacenterCharacteristics characteristics = new DatacenterCharacteristics("x86", "Linux", "KVM", hosts, 0, 0,
 				0, 0, 0);
-		return new RLGpuDatacenter("Datacenter", characteristics, new GpuVmAllocationPolicySimple(hosts),
-				storageList, cfg.schedulingInterval, cfg.placementWindow, agent, cfg.queueSize, cfg.maxWait,
-				cfg.checkInvariants);
+		RLGpuDatacenter datacenter = new RLGpuDatacenter("Datacenter", characteristics,
+				new GpuVmAllocationPolicySimple(hosts), storageList, cfg.schedulingInterval, cfg.placementWindow, agent,
+				cfg.queueSize, cfg.maxWait, cfg.checkInvariants);
+		datacenter.setPowerSavingMode(cfg.powerSaving);
+		return datacenter;
 	}
 
 	private static PowerGpuHost createHost(int hostId, GymConfig cfg) {
@@ -88,7 +95,7 @@ final class ClusterFactory {
 		}
 		List<VideoCard> videoCards = new ArrayList<>();
 		for (int videoCardId = 0; videoCardId < cfg.cardsPerHost; videoCardId++) {
-			videoCards.add(createA16(videoCardId, cfg.pgpusPerCard, cfg.partitionedVgpu));
+			videoCards.add(createA16(videoCardId, cfg.pgpusPerCard, cfg.partitionedVgpu, cfg.gpuPowerGate));
 		}
 		return new PowerGpuHost(hostId, GpuHostTags.DUAL_INTEL_XEON_PLATINUM_8380_A16,
 				new RamProvisionerSimple(GpuHostTags.DUAL_INTEL_XEON_PLATINUM_8380_RAM),
@@ -99,8 +106,11 @@ final class ClusterFactory {
 						GpuHostTags.DUAL_INTEL_XEON_PLATINUM_8380_STATIC_POWER_PERCENT));
 	}
 
-	/** An A16 with its first numPgpus pGPUs; partitioned picks the fixed vGPU scheduler. */
-	private static PowerVideoCard createA16(int videoCardId, int numPgpus, boolean partitioned) {
+	/**
+	 * An A16 with its first numPgpus pGPUs; partitioned picks the fixed vGPU scheduler, powerGate
+	 * makes idle pGPUs draw nothing.
+	 */
+	private static PowerVideoCard createA16(int videoCardId, int numPgpus, boolean partitioned, boolean powerGate) {
 		List<Pgpu> pgpus = new ArrayList<>();
 		for (int pgpuId = 0; pgpuId < numPgpus; pgpuId++) {
 			List<Pe> pes = new ArrayList<>();
@@ -118,7 +128,7 @@ final class ClusterFactory {
 				: new PerformanceVgpuSchedulerSpaceShared(VideoCardTags.NVIDIA_A16_CARD, pgpus,
 						new PgpuSelectionPolicySimple(), new PerformanceModelGpuNull());
 		return new PowerVideoCard(videoCardId, VideoCardTags.NVIDIA_A16_CARD, vgpuScheduler,
-				new VideoCardBwProvisionerShared(BusTags.PCI_E_4_X16_BW), PowerVideoCardTags.getA16PowerModel(false));
+				new VideoCardBwProvisionerShared(BusTags.PCI_E_4_X16_BW), PowerVideoCardTags.getA16PowerModel(powerGate));
 	}
 
 	/** vGPU and cloudlet ids of a job: job id * MAX_GPUS_PER_JOB + index of the GPU. */
@@ -127,7 +137,7 @@ final class ClusterFactory {
 	/** A job is one VM with one vGPU per requested GPU; the VM is placed only if all of them fit. */
 	static GpuVm createVm(Job job, int brokerId) {
 		GpuVm vm = new GpuVm(job.id(), brokerId, GpuHostTags.DUAL_INTEL_XEON_PLATINUM_8380_PE_MIPS,
-				VM_PES * job.numGpus(), VM_RAM_MB * job.numGpus(), VM_BW, VM_IMAGE_MB, "KVM", "Job",
+				job.cpuCores(), job.ramMb(), VM_BW, VM_IMAGE_MB, "KVM", "Job",
 				new GpuCloudletSchedulerTimeShared());
 		long bw = VideoCardTags.NVIDIA_A16_CARD_BW_PER_BUS * job.sms() / VideoCardTags.NVIDIA_A16_CARD_GPU_PES;
 		for (int g = 0; g < job.numGpus(); g++) {

@@ -42,6 +42,10 @@ public class GymConfig {
 	public boolean partitionedVgpu = true;
 	/** Checks the allocation invariants after every placement and release (see {@link InvariantChecker}). */
 	public boolean checkInvariants = true;
+	/** Idle hosts (no job) draw no power, as if switched off (GPUCloudSim's power-saving mode). */
+	public boolean powerSaving = false;
+	/** Idle pGPUs (no running GPU task) draw no power (power gating of the A16 power model). */
+	public boolean gpuPowerGate = false;
 
 	public void set(String key, double value) {
 		switch (key) {
@@ -62,6 +66,8 @@ public class GymConfig {
 		case "allowOversize" -> allowOversize = value != 0;
 		case "partitionedVgpu" -> partitionedVgpu = value != 0;
 		case "checkInvariants" -> checkInvariants = value != 0;
+		case "powerSaving" -> powerSaving = value != 0;
+		case "gpuPowerGate" -> gpuPowerGate = value != 0;
 		default -> throw new IllegalArgumentException("unknown config key: " + key);
 		}
 	}

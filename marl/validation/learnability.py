@@ -109,7 +109,7 @@ class Trainer:
         import torch
 
         from mappo.evaluate import to_tensors
-        from mappo.train import compute_gae, ppo_update
+        from mappo.train import compute_gae, make_value_fn, ppo_update
 
         env, k = self.env, self.env.k
         keys = ("job", "hosts", "mask", "ctx", "sh", "sg", "act", "logp", "val", "rew", "done", "teacher")
@@ -145,7 +145,7 @@ class Trainer:
             returns = adv + b["val"]
             self.vnorm.update(returns.flatten())
             flat = {key: v.reshape(steps, *v.shape[2:]) for key, v in b.items()}
-            ppo_update(self.policy, self.critic, self.vnorm, self.opt, self.params, flat, adv.reshape(steps),
+            ppo_update(self.policy, make_value_fn(self.critic, "central", env.g), self.vnorm, self.opt, self.params, flat, adv.reshape(steps),
                        returns.reshape(steps), k, self.hp, bc_weight=bc)
 
     def score(self, table, inst, greedy, seed=0):

@@ -14,8 +14,11 @@ import org.cloudbus.cloudsim.gpu.VideoCardTags;
  */
 public final class Workload {
 
-	/** Columns of a job table row: arrival (s), GPUs, SMs per GPU, memory per GPU (MB), duration (s), priority. */
-	public static final int JOB_COLUMNS = 6;
+	/**
+	 * Columns of a job table row: arrival (s), GPUs, SMs per GPU, GPU memory per GPU (MB), duration (s),
+	 * priority, CPU cores of the job, RAM of the job (MB).
+	 */
+	public static final int JOB_COLUMNS = 8;
 
 	/** Synthetic vGPU profiles on an A16 pGPU: {SMs, memory MB, probability}. */
 	private static final double[][] PROFILES = {
@@ -44,7 +47,8 @@ public final class Workload {
 				}
 			}
 			double duration = Math.exp(logMin + rnd.nextDouble() * (logMax - logMin));
-			jobs.add(new Job(i, t, 1, (int) profile[0], (int) profile[1], duration, 1));
+			jobs.add(new Job(i, t, 1, (int) profile[0], (int) profile[1], duration, 1, Job.DEFAULT_CORES_PER_GPU,
+					Job.DEFAULT_RAM_MB_PER_GPU));
 		}
 		return jobs;
 	}
@@ -56,12 +60,19 @@ public final class Workload {
 
 	/** With allowOversize, keeps jobs asking more GPUs than a host has (they can never be placed). */
 	public static List<Job> fromTable(byte[] table, int gpusPerHost, boolean allowOversize) {
+		return fromTable(table, gpusPerHost, allowOversize, ClusterFactory.HOST_CORES, ClusterFactory.HOST_RAM_MB);
+	}
+
+	/** hostCores and hostRamMb bound a job's VM: a bigger one could never be placed. */
+	public static List<Job> fromTable(byte[] table, int gpusPerHost, boolean allowOversize, int hostCores,
+			int hostRamMb) {
 		ByteBuffer buf = ByteBuffer.wrap(table).order(ByteOrder.LITTLE_ENDIAN);
 		int rows = table.length / (Double.BYTES * JOB_COLUMNS);
 		List<Job> jobs = new ArrayList<>(rows);
 		for (int i = 0; i < rows; i++) {
 			double arrival = buf.getDouble(), gpus = buf.getDouble(), sms = buf.getDouble(), mem = buf.getDouble(),
-					duration = buf.getDouble(), priority = buf.getDouble();
+					duration = buf.getDouble(), priority = buf.getDouble(), cores = buf.getDouble(),
+					ram = buf.getDouble();
 			if (sms < 1 || sms > VideoCardTags.NVIDIA_A16_CARD_GPU_PES || mem > VideoCardTags.NVIDIA_A16_CARD_GPU_MEM) {
 				throw new IllegalArgumentException("job " + i + " does not fit an A16 pGPU: " + sms + " SMs, " + mem + " MB");
 			}
@@ -72,7 +83,11 @@ public final class Workload {
 			if (!(priority > 0)) {
 				throw new IllegalArgumentException("job " + i + " has priority " + priority + "; it must be positive");
 			}
-			jobs.add(new Job(i, arrival, (int) gpus, (int) sms, (int) mem, duration, priority));
+			if (!allowOversize && (cores < 1 || cores > hostCores || ram < 1 || ram > hostRamMb)) {
+				throw new IllegalArgumentException("job " + i + " asks " + cores + " cores and " + ram
+						+ " MB of RAM; a host has " + hostCores + " and " + hostRamMb);
+			}
+			jobs.add(new Job(i, arrival, (int) gpus, (int) sms, (int) mem, duration, priority, (int) cores, (int) ram));
 		}
 		return jobs;
 	}
