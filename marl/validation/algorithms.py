@@ -119,9 +119,13 @@ ORDER_KEYS = {
     "SJF-BestFit": lambda d, w: d,
     "Priority-BestFit": lambda d, w: -w,
     "WSJF-BestFit": lambda d, w: d / w,
+    "PABFD": None,  # largest job first: sorted below
+    # With every host's CPU and RAM free (as in these observations) nothing is stranded: WSJF-BestFit
+    "WSJF-StrandFit": lambda d, w: d / w,
 }
 HOST_RULE = {"FCFS": "first", "FirstFit": "first", "BestFit": "fewest", "SJF-BestFit": "fewest",
-             "Priority-BestFit": "fewest", "WSJF-BestFit": "fewest", "WorstFit": "most", "RandomValid": "any"}
+             "Priority-BestFit": "fewest", "WSJF-BestFit": "fewest", "WorstFit": "most", "RandomValid": "any",
+             "PABFD": "least power", "WSJF-StrandFit": "fewest"}
 
 
 def reference(name, obs, p, chosen=None):
@@ -134,6 +138,10 @@ def reference(name, obs, p, chosen=None):
     if key is not None:
         # Python's sort is stable: equal keys keep arrival order
         jobs = sorted(jobs, key=lambda k: key(float(queue[k, DURATION]), float(queue[k, PRIORITY])))
+    if name == "PABFD":
+        jobs = sorted(jobs, key=lambda k: -float(queue[k, GPUS]))
+    # PABFD: a host is off when all its GPUs are free and no core is held; waking it costs 118 W, each GPU 12.5 W
+    off = [free[h] == p and obs["hosts"][h, 3] >= 1 - 1e-6 for h in range(len(free))]
     actions = [len(free)] * len(queue)
     for k in jobs:
         need = int(round(queue[k, GPUS] * p))
@@ -149,6 +157,8 @@ def reference(name, obs, p, chosen=None):
             h = fit[0]
         elif rule == "fewest":
             h = min(fit, key=lambda h: (free[h] - need, h))
+        elif rule == "least power":
+            h = min(fit, key=lambda h: (118.0 * (off[h] and free[h] == p) + 12.5 * need, free[h] - need, h))
         else:
             h = min(fit, key=lambda h: (-(free[h] - need), h))
         actions[k] = h
@@ -204,6 +214,28 @@ def check_baselines(report, observations, label, p=GPUS_PER_HOST):
         report(overcommit == 0 and idle_left == 0,
                f"{label} | {cls.name} | over-committed windows {overcommit}"
                + ("" if cls is FCFS else f", windows leaving a fitting job deferred {idle_left}"))
+
+
+def check_strandfit(report, p=GPUS_PER_HOST):
+    """A hand case where packing by SMs alone strands GPUs behind exhausted CPUs.
+
+    Host 0 has 4 idle pGPUs and 12% of its cores free; host 1 has 6 idle pGPUs and 90% free.
+    The job takes 1 whole pGPU and 10% of a host's cores, and another queued job needs 10% too.
+    BestFit picks host 0 (3 pGPUs left), which leaves 2% of the cores: its 3 pGPUs are stranded.
+    WSJF-StrandFit picks host 1 (nothing stranded)."""
+    from cloudsim_gym.baselines import WSJFBestFit, WSJFStrandFit
+
+    idle = np.array([4.0, 6.0])
+    queue = np.zeros((2, 7), np.float32)
+    queue[:, VALID], queue[:, GPUS], queue[:, SM], queue[:, MEM] = 1, 1 / p, 1, 1
+    queue[:, DURATION], queue[:, PRIORITY] = [0.1, 0.5], 1
+    hosts = np.column_stack([idle / p, idle / p, idle / p, [0.12, 0.90], [0, 0]]).astype(np.float32)
+    obs = {"hosts": hosts, "queue": queue, "mask": np.ones((2, 2), np.int8), "stats": np.zeros(16),
+           "host_ram": np.ones(2, np.float32), "demand": np.array([[0.10, 0.01], [0.10, 0.01]], np.float32)}
+    stub = Stub(hosts=2, p=p, k=2)
+    best, strand = WSJFBestFit(stub)(obs), WSJFStrandFit(stub)(obs)
+    report(best[0] == 0 and strand[0] == 1,
+           f"hand case | first job: WSJF-BestFit host {best[0]} (strands 3 pGPUs), WSJF-StrandFit host {strand[0]} (strands none)")
 
 
 def actor_inputs(rng, b, g, hg, k, ctx_dim=13):
@@ -282,9 +314,8 @@ def check_mappo(report, seed=0):
            f"{overcommit} over-committed windows in {trials} random windows")
     stub = Stub()
     wrong = 0
-    for cls in ALL:
-        if cls is RandomValid:
-            continue
+    teachers = [cls for cls in ALL if cls is not RandomValid]
+    for cls in teachers:
         policy_b = cls(stub)
         for _ in range(500):
             obs = random_obs(rng)
@@ -292,7 +323,7 @@ def check_mappo(report, seed=0):
             java = policy_b(obs)
             wrong += not np.array_equal(env.coordinate_auction(env.teacher_actions(java)), java)
     report(wrong == 0, f"BC targets | coordinator(teacher actions) = the baseline's placements, "
-                       f"{7 * 500 - wrong}/{7 * 500} windows")
+                       f"{len(teachers) * 500 - wrong}/{len(teachers) * 500} windows")
 
     # 8. GAE
     t_len, w = 40, 3
@@ -388,6 +419,7 @@ def main(argv=None) -> int:
     report = Report()
     rng = np.random.default_rng(args.seed)
     check_baselines(report, [random_obs(rng) for _ in range(args.random)], "random")
+    check_strandfit(report)
     if args.slices:
         recorded = recorded_obs(args.slices, args.seed)
         check_baselines(report, recorded, "Philly")

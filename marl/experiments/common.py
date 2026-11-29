@@ -19,7 +19,10 @@ import numpy as np
 
 HOSTS, CARDS, HOSTS_PER_AGENT = 16, 2, 4
 MAX_WAIT = 24 * 3600
-BASELINES = ("FCFS", "BestFit", "WorstFit", "SJF-BestFit", "WSJF-BestFit", "RandomValid")
+BASELINES = ("FCFS", "BestFit", "WorstFit", "SJF-BestFit", "WSJF-BestFit", "RandomValid", "PABFD")
+# SLA: a job meets it when it starts within max(SLA_FLOOR_S, its own run time): it waits no longer than
+# it runs, and two 60 s windows are always allowed (a job can wait up to a window before any decision)
+SLA_FLOOR_S = 120.0
 CHECKPOINTS = {"training": "runs/ftbc_prio/best.pt", "mixed": "runs/ftbc_mixed/best.pt"}
 # Power modes of the data center (GymConfig keys)
 POWER_MODES = {"always-on": {"powerSaving": 0, "gpuPowerGate": 0},
@@ -58,10 +61,11 @@ def set_config(env, config: dict):
         env.base.sim.set(key, float(value))
 
 
-def run_one(env, policy, table, config=None, tokens_per_s=None, horizon=None, seed=0, waits=False):
+def run_one(env, policy, table, config=None, tokens_per_s=None, horizon=None, seed=0, waits=False, greedy=False):
     """policy: a baseline name or an Actor. tokens_per_s: per job, the tokens it serves per second
     while running (0 for jobs that serve none). horizon: the end of the period over which tokens per
-    minute are counted (default: the last arrival). waits: also return the per-job waits as "_waits"."""
+    minute are counted (default: the last arrival). waits: also return the per-job waits as "_waits".
+    greedy: an Actor takes each agent's most likely bid instead of sampling the auction."""
     from cloudsim_gym.baselines import ALL
     from mappo.evaluate import run_actor, run_baseline
 
@@ -69,7 +73,7 @@ def run_one(env, policy, table, config=None, tokens_per_s=None, horizon=None, se
     if isinstance(policy, str):
         stats = run_baseline(env, next(c for c in ALL if c.name == policy), table)
     else:
-        stats = run_actor(env, policy, table, seed=seed)
+        stats = run_actor(env, policy, table, seed=seed, greedy=greedy)
     out = metrics(stats, table, tokens_per_s, horizon)
     if waits:
         out["_waits"] = stats["waits"]
@@ -94,6 +98,11 @@ def metrics(stats, table, tokens_per_s=None, horizon=None):
         "work_gpu_h": work_gpu_h,
         "kwh_per_gpu_h": stats["energy_j"] / 3.6e6 / max(work_gpu_h, 1e-9),
     }
+    # SLA violations (a rejected job violates it) and ESV = energy x violation rate (Beloglazov & Buyya 2012)
+    waits = np.asarray(stats["waits"], float)
+    violated = ~done | (waits > np.maximum(SLA_FLOOR_S, duration))
+    out["sla_violation"] = float(violated.mean())
+    out["esv"] = out["energy_kwh"] * out["sla_violation"]
     if tokens_per_s is not None:
         rate = np.asarray(tokens_per_s, float)
         end = float(horizon if horizon is not None else table[:, 0].max())
@@ -137,11 +146,11 @@ def save_results(path, results):
 
 def table_of(cell, columns, rng, sort="score"):
     """Prints mean (and 95% CI of the first column) of every policy in a cell: name -> list of metric dicts."""
-    head = f"  {'policy':14s}" + "".join(f"{c:>13s}" for c in columns) + f"{'95% CI ' + columns[0]:>22s}"
+    head = f"  {'policy':14s}" + "".join(f"{c:>15s}" for c in columns) + f"{'95% CI ' + columns[0]:>22s}"
     print(head)
     for name in sorted(cell, key=lambda k: np.mean([r[sort] for r in cell[k]])):
         rows = cell[name]
         vals = [np.mean([r[c] for r in rows]) for c in columns]
         lo, hi = bootstrap_ci([r[columns[0]] for r in rows], rng)
-        print(f"  {name:14s}" + "".join(f"{v:13.3f}" if abs(v) < 100 else f"{v:13.0f}" for v in vals)
+        print(f"  {name:14s}" + "".join(f"{v:15.3f}" if abs(v) < 100 else f"{v:15.0f}" for v in vals)
               + f"   [{lo:8.3g}, {hi:8.3g}]")

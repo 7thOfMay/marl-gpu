@@ -95,7 +95,8 @@ marl/
   cloudsim_gym/env.py             CloudSimGpuEnv (Gymnasium)
   cloudsim_gym/marl_env.py        GpuClusterMAEnv (PettingZoo), claim / auction coordinators
   cloudsim_gym/capacity.py        capacity bookkeeping within one window
-  cloudsim_gym/baselines.py       FCFS, FirstFit, BestFit, SJF-BestFit, Priority-BestFit, WSJF-BestFit, WorstFit, RandomValid
+  cloudsim_gym/baselines.py       FCFS, FirstFit, BestFit, SJF-BestFit, Priority-BestFit, WSJF-BestFit, WorstFit, RandomValid,
+                                  PABFD, WSJF-StrandFit
   cloudsim_gym/traces/            Philly (training) and Alibaba 2025 (inference) trace loaders
   cloudsim_gym/instances.py       hand-written instances (YAML) for the validation cases
   mappo/                          model, train, bc, evaluate, sweep, workload, vec_env
@@ -121,9 +122,9 @@ marl/
   experiments/energy.py           energy vs waiting time of every policy, always-on and power-saving
   experiments/sharing.py          no-share vs share on the same jobs: wait, energy, tokens per minute
   experiments/per_server.py       one agent per server (IPPO, MAPPO) on 16-64 hosts
-  fastsim/sim.py                  vectorized window simulator (CloudSim's timing), decentralized power-of-d agents
-  fastsim/validate.py             fastsim against CloudSim, job by job
-  fastsim/scale.py                10^2 to 10^6 server agents with a mean-field context
+  experiments/burst.py            arrival bursts (x2, x4, x8 in one hour) on the mixed test slices
+  experiments/multi_objective.py  reward weights for waiting time, utilization and energy (--wait/util/energy-weight)
+  experiments/power_of_d.py       decentralized power-of-d placement on CloudSim, one agent per server, N = 4 ... 256
   tests/                          the tier-0 cases as pytest tests
 ```
 
@@ -179,7 +180,7 @@ sha256sum data/raw/trace-data.tar.gz   # 2037ccf63a725a02be718b0e1aeee6142c90b7f
 .venv/Scripts/python -m cloudsim_gym.traces.philly prepare data/raw/trace-data.tar.gz data/philly_jobs.csv
 ```
 
-**Alibaba GPU v2023** (same repository, folder `cluster-trace-gpu-v2023`): GPU-sharing tasks (ATC'23). Copy `csv/openb_pod_list_default.csv` to `data/openb_pod_list_default.csv`; `experiments.sharing`, `fastsim.validate` and `fastsim.scale` read it.
+**Alibaba GPU v2023** (same repository, folder `cluster-trace-gpu-v2023`): GPU-sharing tasks (ATC'23). Copy `csv/openb_pod_list_default.csv` to `data/openb_pod_list_default.csv`; `experiments.sharing` and `experiments.power_of_d` read it.
 
 **Alibaba GPU v2025** (https://github.com/alibaba/clusterdata, folder `cluster-trace-gpu-v2025`, included in that repository's zip): 31 days of online DLRM inference (NSDI'25). Take `disaggregated_DLRM_trace.csv` (2 MB), then run:
 
@@ -255,8 +256,7 @@ Run before any experiment; a red check invalidates every result built on top of 
 .venv/Scripts/python -W ignore -m validation.queueing     # M/M/1, M/M/c: exact FCFS recursion and Erlang C / Pollaczek-Khinchine
 .venv/Scripts/python -W ignore -m validation.tier3        # the report's setting on 60 slices per cell: CIs, Wilcoxon (~2 h)
 .venv/Scripts/python -W ignore -m validation.energy       # energy = power formulas recomputed from the schedule (48 episodes)
-.venv/Scripts/python -W ignore -m fastsim.validate        # fastsim reproduces CloudSim's waits job by job
-.venv/Scripts/python -m pytest tests -q                   # the tier-0 cases, the solvers, the algorithm checks and fastsim as pytest tests
+.venv/Scripts/python -m pytest tests -q                   # the tier-0 cases, the solvers, the algorithm checks and power-of-d as pytest tests
 ```
 
 - **Tier 0** (`validation/tier0/*.yaml`): one or two hosts and 2–5 jobs, with answers computed by hand: queue order (FCFS vs SJF), weights (WSJF vs SJF), fragmentation (BestFit vs WorstFit), the gang invariant (a 5-GPU job on 4-GPU hosts), the capacity invariant, and two vGPUs sharing one pGPU (the regression test of the `isSuitable` fix, plus the original scheduler's behavior). `validation/tier0/README.md` gives the timing model the hand calculations use.
@@ -268,7 +268,6 @@ Run before any experiment; a red check invalidates every result built on top of 
 - **Learnability** (`validation/learnability.py`): PPO from scratch improves on 6/6 small instances but reaches the optimum on 2/6 (the queue order is a local optimum Smith's order is hard to reach from). Cloned from WSJF and trained by PPO alone, the actor keeps the optimum in 9/9 runs with the report's fine-tuning settings (lr 1e-4, clip 0.1) and loses it in 9/9 with lr 1e-3, 6 of them collapsing to placing no job at all.
 - **Queueing theory** (`validation/queueing.py`): 1-GPU Poisson jobs with exponential run times under FCFS. Every one of 1.2 million jobs starts at the window an FCFS recursion on the grid gives it (10 a window late, behind a release GpuDatacenter noticed up to 0.03 s late), and the mean waits match Pollaczek–Khinchine (M/M/1) and Erlang C (M/M/8, M/M/16 on 4 hosts) within their 95% intervals. This check found two simulator facts the smaller tiers had missed: the GPUs are released 0.140 s after the run, not 0.03 s (the GPU task's 1,024 MB are copied in and out over PCIe 3.0 x16), and a GPU run of 0.01 s or less never ends, so `ClusterFactory` now raises it to 0.02 s. Neither changes a published number: trace jobs last at least 1 s, and no tier-1/2 job's occupancy changes.
 - **Energy** (`validation/energy.py`): GPUCloudSim adds P(t)·Δ every scheduling interval, with 118 W + 515 W × (cores held / 80) per host and 12.5 W + 50 W × (busy SMs / 10) per A16 pGPU. Recomputed from the placements, start and finish times, the formula matches the simulator on 48/48 episodes, with idle hosts powered or off (`powerSaving`) and idle pGPUs powered or gated (`gpuPowerGate`). A GPU task's SMs compute between two 0.065 s PCIe copies.
-- **fastsim** (`fastsim/validate.py`): the vectorized simulator (which tracks each job's CPU cores and RAM like CloudSim) gives every job the same wait as CloudSim (within 0.05 s) for 5 baselines on Philly and GPU-sharing slices, 5,022/5,022 jobs, once it reproduces three CloudSim details: a job arriving exactly at a window waits for the next one, the baselines compare float32 fractions, and CloudSim applies a window's decisions in queue order.
 - **Tier 3** (`validation/tier3.py`): the report's setting on 60 test slices per workload and load (1.0, 1.3, 1.6), with bootstrap intervals and Wilcoxon tests. MAPPO is worse than WSJF-BestFit on training workloads at every load (p < 1e-10); on the mixed workload it beats BestFit at loads 1.3 and 1.6 (−153 s and −711 s, p < 0.01) and is level with WSJF-BestFit (difference within ±125 s, not significant), at a lower GPU utilization.
 
 ## Simulation environment
@@ -337,11 +336,16 @@ Configuration keys (see `GymConfig.java`): `numHosts`, `cardsPerHost`, `numJobs`
 
 The advisor asked for energy as a criterion, GPU sharing (the leftover capacity of each GPU) with tokens per minute, a survey of the models such a data center hosts, agents working per server, and many agents. Results (details and Vietnamese write-up in `docs/`, not in this repository):
 
-- **Energy** (`experiments.energy`, 16 hosts, load 1.3): with every host always on, energy is static power × makespan plus a fixed amount of work, so policies differ only through the makespan. With idle hosts off and idle pGPUs gated, energy falls 32–34% (training) and 12–16% (mixed); WSJF-BestFit has both the lowest wait and the lowest energy, MAPPO uses 3–5% more (p < 0.001).
+- **Energy** (`experiments.energy`, 16 hosts, load 1.3): with every host always on, energy is static power × makespan plus a fixed amount of work, so policies differ only through the makespan. With idle hosts off and idle pGPUs gated, energy falls 32–34% (training) and 12–16% (mixed); WSJF-BestFit has both the lowest wait and the lowest energy, MAPPO uses 3–5% more (p < 0.001). Each run also reports the SLA violation rate (a job rejected or waiting longer than max(120 s, its run time)) and ESV = kWh x that rate; WSJF-BestFit has the lowest ESV. The power-aware baseline PABFD (largest job first, on the host whose power grows least) saves no energy over BestFit: with this linear power model, packing already avoids waking hosts.
 - **Survey** (`cloudsim_gym.traces.models`): 0.5–3B models need 2–6 of a pGPU's 10 SMs to serve 50 tokens/s; 7–14B models fit in INT8/INT4.
 - **Sharing** (`experiments.sharing`, Alibaba 2023 tasks with their GPU share, CPU and RAM; 44% of 1-GPU tasks ask for part of a GPU): at load ≥ 1.0, giving each job its share instead of whole pGPUs cuts the weighted wait by 18–36% and energy by 6–7%, and raises tokens per minute by 1–5%. The gain is capped by the CPU: a 1-GPU task asks for 10 cores (median), and while sharing, a fifth of the hosts have run out of cores with two or more GPUs' worth of SMs left (the fragmentation Prism, NSDI'25, describes). With the jobs' CPU set to the old fixed 4 cores per GPU the same experiment gave 40–75%.
 - **Per-server agents** (`experiments.per_server`): one agent per host, with a decentralized critic (`--critic local`, IPPO) or MAPPO's, does not beat WSJF-BestFit on the test slices (16 hosts: +64 s for IPPO); IPPO matches or beats MAPPO, and every actor, trained on 16 hosts, falls further behind on larger clusters (64 hosts: +200 to +303 s).
-- **Up to a million agents** (`fastsim.scale`): with each job asking 4 random servers that score it from their own state and a mean-field summary, the wait does not grow from 10^4 to 10^6 agents, and a 60 s window takes about 2.7 s at 10^6 servers with the learned actor; the heuristic "fullest of 4" is still the best scorer.
+- **Stranded GPUs** (`experiments.sharing --policies WSJF-BestFit WSJF-StrandFit`, after Prism and FGD): WSJF-StrandFit keeps the WSJF order but avoids hosts that would be left with free SMs and too little CPU or RAM for the smallest queued job. It does not lift the CPU bottleneck of sharing: level with WSJF-BestFit without sharing, 7% worse with sharing at loads 1.2-1.4 (p = 0.004 at 1.4, 10 slices). The CPU limit is one of capacity, not of placement.
+- **Multi-objective reward** (`experiments.multi_objective`, mixed, load 1.3, idle hosts off, 15 slices): actors trained with reward weights (wait, util, energy) = (1, 0, 0), (1, 1, 1) and (1, 0, 3) do not differ significantly in waiting time, energy or SLA violations; all six policies use 135.5-137.3 kWh, since with a linear power model a placement can only save the idle power of hosts kept on. WSJF-BestFit stays ahead on wait, energy and SLA (p < 0.001 against MAPPO-wait).
+
+- **Power-of-d** (`experiments.power_of_d`, CloudSim, one agent per server, N = 4 ... 256, 5 slices each): every job asks 4 random servers that score it from their own state and a mean-field summary; no agent sees the whole cluster. The decentralized scorers always wait longer than the central WSJF-BestFit, and the gap grows with N (best scorer 1.07-1.19x for N <= 16, 1.4-1.7x for N = 32-256). Asking 4 servers always beats asking one at random; among the 4-choice scorers the differences are not significant with 5 slices. At N = 256 every policy waits 3-4x longer, the 64-slot window becoming the bottleneck.
+
+- **Bursts** (`experiments.burst`, after Fang and Gao 2025): squeezing the second hour of the mixed test slices (load 1.0, 20 slices) into 60/f minutes raises every policy's wait; at x8, WSJF-BestFit +39%, BestFit +34%, MAPPO +19%. MAPPO stays behind WSJF-BestFit at every level (+55 s to +39 s, p < 0.001).
 
 ## Technical notes
 

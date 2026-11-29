@@ -41,6 +41,9 @@ def parse_args():
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--steps", type=int, default=128, help="decisions per worker per iteration")
     p.add_argument("--hosts", type=int, default=16)
+    p.add_argument("--train-hosts", type=int, nargs="*",
+                   help="cluster sizes to train on, one per iteration in turn (default: --hosts); several "
+                        "need --critic local. Validation runs on each size")
     p.add_argument("--cards", type=int, default=2, help="A16 cards per host (4 pGPUs each)")
     p.add_argument("--hosts-per-agent", type=int, default=4)
     p.add_argument("--coord", choices=("claim", "auction"), default="auction",
@@ -71,6 +74,12 @@ def parse_args():
     p.add_argument("--critic", choices=("central", "local"), default="central",
                    help="central: MAPPO's critic on the global state; local: one value per agent from its own "
                         "view only (IPPO / decentralized training), the agents' values averaged into the baseline")
+    p.add_argument("--wait-weight", type=float, default=1.0, help="reward weight of the waiting time")
+    p.add_argument("--util-weight", type=float, default=0.0,
+                   help="reward weight of the busy pGPUs per window (work done early: utilization, makespan)")
+    p.add_argument("--energy-weight", type=float, default=0.0, help="reward weight of the power drawn (kW per host)")
+    p.add_argument("--power-mode", choices=("always-on", "power-saving"), default="always-on",
+                   help="power-saving: idle hosts off and idle pGPUs gated, so placement changes the energy")
     p.add_argument("--critic-warmup", type=int, default=0,
                    help="iterations at the start that update only the critic (useful with --init)")
     return p.parse_args()
@@ -110,6 +119,17 @@ def evaluate_actions(policy, flat, idx, k):
                        flat["mask"][idx].reshape(m * g, *flat["mask"].shape[2:]),
                        flat["ctx"][idx].reshape(m * g, -1))
     return dist, dist.log_prob(flat["act"][idx].reshape(m * s, k)).sum(-1)
+
+
+def objective(stats, ref, args):
+    """Validation objective of a multi-objective run, relative to WSJF-BestFit on the same slices (1 = as
+    good as WSJF-BestFit on every criterion, lower is better): the reward weights applied to the waiting
+    time, the energy, and the mean of makespan and inverse utilization (what the util term rewards)."""
+    w = (args.wait_weight, args.util_weight, args.energy_weight)
+    terms = (stats["score"] / ref["score"],
+             0.5 * (stats["makespan"] / ref["makespan"] + ref["avg_gpu_util"] / max(stats["avg_gpu_util"], 1e-9)),
+             stats["energy_j"] / ref["energy_j"])
+    return sum(a * b for a, b in zip(w, terms)) / sum(w)
 
 
 def make_value_fn(critic, kind, groups):
@@ -173,51 +193,75 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     (out / "args.json").write_text(json.dumps(vars(args), indent=1))
 
-    cfg = env_config(args.hosts, args.cards)
+    sizes = args.train_hosts or [args.hosts]
+    if len(sizes) > 1 and args.critic != "local":
+        raise ValueError("--train-hosts with several sizes needs --critic local (the central critic's input "
+                         "grows with the number of hosts)")
     pgpus = args.cards * 4
-    slices = make_slices(args.workload, args.hosts * pgpus, pgpus, args.hours, args.inference_share)
-    env_kwargs = {"config": cfg, "java_opts": ("-Xmx256m", "-XX:+UseSerialGC"), "coord": args.coord}
-    if args.bc > 0:
-        env_kwargs["teacher"] = args.teacher
-    vec = VecEnv(args.workers, args.hosts_per_agent, env_kwargs, seed=args.seed)
-    spec = vec.spec
-    g, k, w = spec["groups"], spec["queue"], args.workers
+    java_opts = ("-Xmx256m", "-XX:+UseSerialGC")
+    pools = []  # one set of workers per cluster size; iteration it collects on sizes[(it - 1) % len(sizes)]
+    multi = args.util_weight > 0 or args.energy_weight > 0
+    power = {"always-on": {"powerSaving": 0, "gpuPowerGate": 0},
+             "power-saving": {"powerSaving": 1, "gpuPowerGate": 1}}[args.power_mode]
+    reward = {"wait_weight": args.wait_weight, "util_weight": args.util_weight, "energy_weight": args.energy_weight}
+    for hosts in sizes:
+        cfg = {**env_config(hosts, args.cards), **power}
+        env_kwargs = {"config": cfg, "java_opts": java_opts, "coord": args.coord, **reward}
+        if args.bc > 0:
+            env_kwargs["teacher"] = args.teacher
+        pools.append({"hosts": hosts, "cfg": cfg,
+                      "slices": make_slices(args.workload, hosts * pgpus, pgpus, args.hours, args.inference_share),
+                      "vec": VecEnv(args.workers, args.hosts_per_agent, env_kwargs, seed=args.seed)})
+    spec = pools[0]["vec"].spec
+    k, w = spec["queue"], args.workers
     dims = {"actor": (JOB_DIM, HOST_FEATURES, spec["ctx_dim"], args.hidden),
             "critic": (JOB_DIM, HOST_FEATURES, spec["state_dim"])}
     if args.critic == "local":
         dims["critic"] = (JOB_DIM, HOST_FEATURES, spec["ctx_dim"])
     actor, vnorm = Actor(*dims["actor"]), ValueNorm()
     critic = LocalCritic(*dims["critic"]) if args.critic == "local" else Critic(*dims["critic"])
-    value_fn = make_value_fn(critic, args.critic, g)
     if args.init:
         init = torch.load(args.init, weights_only=False)
         if tuple(init["dims"]["actor"]) != dims["actor"]:
             raise ValueError(f"--init actor dims {init['dims']['actor']} != {dims['actor']}")
         actor.load_state_dict(init["actor"])
         print(f"actor initialized from {args.init} (validation score {init['val_avg_wait']:.0f}s)", flush=True)
-    policy = MultiAgentPolicy(actor, args.coord, g)
-    s = policy.samples_per_env
+    for pool in pools:
+        pool["g"] = g = pool["vec"].spec["groups"]
+        pool["policy"] = MultiAgentPolicy(actor, args.coord, g)
+        pool["value_fn"] = make_value_fn(critic, args.critic, g)
     greedy_eval = False  # sampling evaluates better than greedy decoding for both schemes
     params = list(actor.parameters()) + list(critic.parameters())
     opt = torch.optim.Adam(params, lr=args.lr, eps=1e-5)
 
-    # Validation: fixed slices, the baselines are computed once
-    eval_env = GpuClusterMAEnv(hosts_per_agent=args.hosts_per_agent, seed=0, config=cfg, coord=args.coord,
-                               java_opts=("-Xmx256m", "-XX:+UseSerialGC"))
-    val = slices.fixed(args.eval_slices, period=VAL, load=EVAL_LOAD, seed=999)
-    val_base = summarize(baseline_results(eval_env, val, names=("BestFit", "SJF-BestFit", "WSJF-BestFit")))
-    print(f"{g} agents x {args.hosts_per_agent} hosts x {pgpus} pGPUs; validation baselines: "
-          + ", ".join(f"{n} score={s['score']:.0f}s" for n, s in val_base.items()), flush=True)
-
-    arrays = [r[0] for r in vec.reset(range(w), [slices.sample(rng)[0] for _ in range(w)])]
+    # Validation: fixed slices on every training size, the baselines are computed once. With several
+    # sizes the checkpoint is chosen on the mean of (score / WSJF-BestFit's score) over the sizes.
+    for pool in pools:
+        pool["val"] = pool["slices"].fixed(args.eval_slices, period=VAL, load=EVAL_LOAD, seed=999)
+        eval_env = GpuClusterMAEnv(hosts_per_agent=args.hosts_per_agent, seed=0, config=pool["cfg"],
+                                   coord=args.coord, java_opts=java_opts)
+        try:
+            base_runs = baseline_results(eval_env, pool["val"], names=("BestFit", "SJF-BestFit", "WSJF-BestFit"))
+            pool["val_base"] = summarize(base_runs)
+            pool["val_ref"] = base_runs["WSJF-BestFit"]  # per slice, for the multi-objective selection
+        finally:
+            eval_env.close()
+        print(f"{pool['g']} agents x {args.hosts_per_agent} hosts x {pgpus} pGPUs; validation baselines: "
+              + ", ".join(f"{n} score={s['score']:.0f}s" for n, s in pool["val_base"].items()), flush=True)
+        pool["arrays"] = [r[0] for r in pool["vec"].reset(range(w), [pool["slices"].sample(rng)[0]
+                                                                     for _ in range(w)])]
     episodes, best = [], float("inf")
     log = open(out / "log.csv", "w", newline="")
     writer = csv.writer(log)
     writer.writerow(["iter", "env_steps", "episodes", "train_score", "val_score", "val_vs_bestfit",
-                     "policy_loss", "value_loss", "entropy", "seconds"])
+                     "policy_loss", "value_loss", "entropy", "seconds", "hosts"])
     env_steps, start = 0, time.time()
 
     for it in range(1, args.iters + 1):
+        pool = pools[(it - 1) % len(pools)]
+        vec, slices, policy, value_fn, g, arrays = (pool[x] for x in ("vec", "slices", "policy", "value_fn", "g",
+                                                                      "arrays"))
+        s = policy.samples_per_env
         buf = {key: [] for key in ("job", "hosts", "mask", "ctx", "sh", "sg", "act", "logp", "val", "rew", "done")}
         if args.bc > 0:
             buf["teacher"] = []
@@ -248,6 +292,7 @@ def main():
                 for i, (arr, _) in zip(finished, fresh):
                     arrays[i] = arr
             env_steps += w
+        pool["arrays"] = arrays
 
         b = {key: torch.stack(v) for key, v in buf.items()}  # leading dims (T, W)
         with torch.no_grad():
@@ -269,32 +314,50 @@ def main():
         recent = episodes[-20:]
         train_wait = np.mean([with_score(e)["score"] for e in recent]) if recent else float("nan")
         val_wait = rel = float("nan")
+        per_size = []
         if it % args.eval_every == 0 or it == args.iters:
             actor.eval()
-            val_wait = float(np.mean([run_actor(eval_env, actor, table, seed=i, greedy=greedy_eval)["score"]
-                                      for i, (table, _) in enumerate(val)]))
+            for other in pools:
+                eval_env = GpuClusterMAEnv(hosts_per_agent=args.hosts_per_agent, seed=0, config=other["cfg"],
+                                           coord=args.coord, java_opts=java_opts)
+                try:
+                    runs = [run_actor(eval_env, actor, table, seed=i, greedy=greedy_eval)
+                            for i, (table, _) in enumerate(other["val"])]
+                finally:
+                    eval_env.close()
+                score = float(np.mean([r["score"] for r in runs]))
+                rel_size = (float(np.mean([objective(r, ref, args) for r, ref in zip(runs, other["val_ref"])]))
+                            if multi else score / other["val_base"]["WSJF-BestFit"]["score"])
+                per_size.append((other["hosts"], score, rel_size))
             actor.train()
-            rel = val_wait / val_base["BestFit"]["score"] - 1
+            val_wait = per_size[0][1]
+            rel = val_wait / pools[0]["val_base"]["BestFit"]["score"] - 1
+            select = val_wait if len(pools) == 1 and not multi else float(np.mean([r for _, _, r in per_size]))
             ckpt = {"actor": actor.state_dict(), "critic": critic.state_dict(), "dims": dims, "args": vars(args),
-                    "iter": it, "val_avg_wait": val_wait}
+                    "iter": it, "val_avg_wait": val_wait, "val_per_size": per_size}
             torch.save(ckpt, out / "last.pt")
-            if val_wait < best:
-                best = val_wait
+            if select < best:
+                best = select
                 torch.save(ckpt, out / "best.pt")
         elapsed = time.time() - start
-        writer.writerow([it, env_steps, len(episodes), train_wait, val_wait, rel, pl, vl, ent, round(elapsed)])
+        writer.writerow([it, env_steps, len(episodes), train_wait, val_wait, rel, pl, vl, ent, round(elapsed),
+                         pool["hosts"]])
         log.flush()
-        msg = (f"it {it:4d}  steps {env_steps:7d}  eps {len(episodes):4d}  train_score {train_wait:7.0f}s  "
-               f"pl {pl:+.3f}  vl {vl:.3f}  ent {ent:.3f}  {elapsed / 60:5.1f} min")
-        if not np.isnan(val_wait):
-            msg += (f"  | VAL score {val_wait:.0f}s ({rel:+.1%} vs BestFit; "
-                    f"SJF-BestFit {val_base['SJF-BestFit']['score']:.0f}s, "
-                    f"WSJF-BestFit {val_base['WSJF-BestFit']['score']:.0f}s)")
+        msg = (f"it {it:4d}  hosts {pool['hosts']:3d}  steps {env_steps:7d}  eps {len(episodes):4d}  "
+               f"train_score {train_wait:7.0f}s  pl {pl:+.3f}  vl {vl:.3f}  ent {ent:.3f}  {elapsed / 60:5.1f} min")
+        if per_size:
+            base = pools[0]["val_base"]
+            msg += (f"  | VAL score {val_wait:.0f}s ({rel:+.1%} vs BestFit; SJF-BestFit "
+                    f"{base['SJF-BestFit']['score']:.0f}s, WSJF-BestFit {base['WSJF-BestFit']['score']:.0f}s)")
+            if multi:
+                msg += f" | objective {select:.3f} (WSJF-BestFit = 1)"
+            if len(pools) > 1:
+                msg += " | per size: " + ", ".join(f"{h} hosts {sc:.0f}s ({r:.2f}x WSJF)" for h, sc, r in per_size)
         print(msg, flush=True)
 
     log.close()
-    vec.close()
-    eval_env.close()
+    for pool in pools:
+        pool["vec"].close()
 
 
 if __name__ == "__main__":

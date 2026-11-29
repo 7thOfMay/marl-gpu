@@ -3,13 +3,14 @@
 import numpy as np
 import pytest
 
-from validation.algorithms import Report, check_baselines, check_mappo, random_obs
+from validation.algorithms import Report, check_baselines, check_mappo, check_strandfit, random_obs
 
 
 def test_baselines_match_their_definitions():
     rng = np.random.default_rng(1)
     report = Report()
     check_baselines(report, [random_obs(rng) for _ in range(1000)], "random")
+    check_strandfit(report)
     assert report.checks and not report.failures
 
 

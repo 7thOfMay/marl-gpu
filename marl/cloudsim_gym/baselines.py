@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .capacity import DURATION, PRIORITY, VALID, Capacity
+from .capacity import DURATION, GPUS, PRIORITY, SM, VALID, Capacity
 
 
 class Policy:
@@ -37,8 +37,7 @@ class _Greedy(Policy):
                 if self.blocking:
                     break
                 continue
-            n, sm, _, _ = cap.demand(k)
-            host = self.choose_host(candidates, cap.free_sm, n * sm)
+            host = self.choose(cap, k, candidates)
             actions[k] = host
             cap.take(k, host)
         return actions
@@ -46,6 +45,10 @@ class _Greedy(Policy):
     def order(self, obs):
         """Queue slots to consider, in arrival order by default."""
         return np.flatnonzero(obs["queue"][:, VALID] > 0)
+
+    def choose(self, cap, k, candidates):
+        n, sm, _, _ = cap.demand(k)
+        return self.choose_host(candidates, cap.free_sm, n * sm)
 
     def choose_host(self, candidates, free_sm, demand):
         raise NotImplementedError
@@ -135,4 +138,70 @@ class RandomValid(_Greedy):
         return int(self.rng.choice(candidates))
 
 
-ALL = (FCFS, FirstFit, BestFit, SJFBestFit, PriorityBestFit, WSJFBestFit, WorstFit, RandomValid)
+class PABFD(BestFit):
+    """Power-aware best fit decreasing (Beloglazov & Buyya 2012; the EPOBF family adapts it to
+    GPUs): the largest jobs first, each on the host where the cluster's power grows least, ties
+    broken by BestFit.
+
+    With the simulator's power model (ClusterFactory) the dynamic power of a job (515 W x its
+    share of a host's cores, 50 W x its SMs) is the same on every host, so the power added by a
+    placement differs only by what it wakes up when idle hardware is off (power-saving mode):
+        118 W     if the host has no job
+        12.5 W    per pGPU taken from idle: a whole-GPU job takes n idle pGPUs anywhere; a shared
+                  job takes none if the partly used pGPUs of the host have room (from the
+                  aggregate free SMs, so fragmentation inside pGPUs is ignored), else n
+    In always-on mode nothing is woken and it is BestFit on the decreasing order."""
+
+    name = "PABFD"
+    HOST_IDLE_W, PGPU_IDLE_W = 118.0, 12.5
+
+    def order(self, obs):
+        valid = np.flatnonzero(obs["queue"][:, VALID] > 0)
+        q = obs["queue"][valid]
+        return valid[np.argsort(-(q[:, GPUS] * q[:, SM]), kind="stable")]
+
+    def added_power(self, cap, k, hosts):
+        n, sm, _, whole = cap.demand(k)
+        empty = (cap.idle[hosts] >= cap.p - 1e-6) & (cap.free_cpu[hosts] >= 1 - 1e-6)
+        if whole:
+            woken = np.full(len(hosts), n, float)
+        else:
+            partial_room = cap.free_sm[hosts] - cap.idle[hosts]
+            woken = np.where(partial_room >= n * sm - 1e-6, 0.0, n)
+        return self.HOST_IDLE_W * empty + self.PGPU_IDLE_W * woken
+
+    def choose(self, cap, k, candidates):
+        n, sm, _, _ = cap.demand(k)
+        power = self.added_power(cap, k, candidates)
+        left = cap.free_sm[candidates] - n * sm
+        return int(candidates[np.lexsort((left, power))[0]])
+
+
+class WSJFStrandFit(WSJFBestFit):
+    """WSJF order, then the host that strands the fewest GPU resources (after Prism, NSDI'25, and
+    FGD, ATC'23): a placement that leaves a host with free SMs but less free CPU (or RAM) than the
+    smallest visible job needs makes those SMs unusable. Among the hosts that strand least, BestFit.
+
+    stranded(host) = free SMs left on the host after the placement, counted only when the CPU or
+    RAM left is below the smallest CPU / RAM demand in the visible queue (0 otherwise)."""
+
+    name = "WSJF-StrandFit"
+
+    def __call__(self, obs):
+        valid = obs["queue"][:, VALID] > 0
+        res = obs["demand"] if "demand" in obs else np.zeros((len(valid), 2), np.float32)
+        self._min_cpu = float(res[valid, 0].min()) if valid.any() else 0.0
+        self._min_ram = float(res[valid, 1].min()) if valid.any() else 0.0
+        return super().__call__(obs)
+
+    def choose(self, cap, k, candidates):
+        n, sm, _, _ = cap.demand(k)
+        left_sm = cap.free_sm[candidates] - n * sm
+        left_cpu = cap.free_cpu[candidates] - float(cap.res[k, 0])
+        left_ram = cap.free_ram[candidates] - float(cap.res[k, 1])
+        starved = (left_cpu < self._min_cpu - 1e-6) | (left_ram < self._min_ram - 1e-6)
+        stranded = np.where(starved, np.maximum(left_sm, 0.0), 0.0)
+        return int(candidates[np.lexsort((left_sm, np.round(stranded, 6)))[0]])
+
+
+ALL = (FCFS, FirstFit, BestFit, SJFBestFit, PriorityBestFit, WSJFBestFit, WorstFit, RandomValid, PABFD, WSJFStrandFit)

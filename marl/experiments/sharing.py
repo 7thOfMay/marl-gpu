@@ -12,7 +12,8 @@ Modes of one slice:
     no-share     every GPU a job asks for is a whole pGPU (today's setting)
     share        a job gets ceil(gpu_milli / 100) of a pGPU's 10 SMs, memory in proportion
     share+20%    share, but a job on part of a pGPU runs 20% longer (interference
-                 between neighbours, which the simulator does not model; a sensitivity check)
+                 between neighbours, which the simulator does not model; a sensitivity check).
+                 --modes share+10% share+40% runs other slowdowns (into another --out file).
 
 Metrics per policy: score (priority-weighted mean wait, s), wait of the
 inference services, makespan, energy (kWh), J per token, tokens per minute
@@ -21,6 +22,8 @@ no-share per policy, paired on the slices.
 
     python -m experiments.sharing --loads 0.8 1.0 1.2 --slices 10
     python -m experiments.sharing --summary
+    python -m experiments.sharing --loads 1.0 1.2 1.4 --modes share+10% share+40% \
+        --policies WSJF-BestFit BestFit --no-mappo --out runs/sharing_slowdown.json
 """
 
 from __future__ import annotations
@@ -34,35 +37,48 @@ from experiments.common import (BASELINES, CARDS, CHECKPOINTS, HOSTS, POWER_MODE
                                 make_env, paired, run_one, save_results, table_of)
 
 MODES = ("no-share", "share", "share+20%")
-SLOWDOWN = 0.2
-COLUMNS = ("score", "wait_inference", "tokens_per_min", "j_per_token", "energy_kwh", "makespan_h", "avg_gpu_util")
+COLUMNS = ("score", "wait_inference", "tokens_per_min", "j_per_token", "energy_kwh", "sla_violation", "esv", "makespan_h",
+           "avg_gpu_util")
 
 
-def tables_of(share, whole, tokens):
-    slow = share.copy()
-    part = slow[:, 2] < 10
-    slow[part, 4] *= 1 + SLOWDOWN
-    slow_tokens = np.where(part, tokens / (1 + SLOWDOWN), tokens)
-    return {"no-share": (whole, tokens), "share": (share, tokens), "share+20%": (slow, slow_tokens)}
+def slowdown_of(mode):
+    """'share+20%' -> 0.2."""
+    return float(mode.removeprefix("share+").removesuffix("%")) / 100
 
 
-def run_cell(load, n, seed, done=None, with_mappo=True):
+def tables_of(share, whole, tokens, modes=MODES):
+    out = {}
+    for mode in modes:
+        if mode == "no-share":
+            out[mode] = (whole, tokens)
+        elif mode == "share":
+            out[mode] = (share, tokens)
+        else:  # a job on part of a pGPU runs longer and serves fewer tokens per second
+            s = slowdown_of(mode)
+            slow = share.copy()
+            part = slow[:, 2] < 10
+            slow[part, 4] *= 1 + s
+            out[mode] = (slow, np.where(part, tokens / (1 + s), tokens))
+    return out
+
+
+def run_cell(load, n, seed, done=None, with_mappo=True, modes=MODES, baselines=BASELINES):
     from cloudsim_gym.traces.openb import SharingSlices
 
     env = make_env()
     actor = load_actor(CHECKPOINTS["mixed"]) if with_mappo else None
-    policies = list(BASELINES) + (["MAPPO"] if actor is not None else [])
+    policies = list(baselines) + (["MAPPO"] if actor is not None else [])
     sl = SharingSlices(HOSTS * CARDS * 4, gpus_per_host=CARDS * 4)
     slices = sl.fixed(n, load, seed)
-    out = done or {m: {} for m in MODES}
-    for m in MODES:  # resumes per policy: a retrained checkpoint reruns only its own rows
+    out = done or {}
+    for m in modes:  # resumes per policy: a retrained checkpoint reruns only its own rows
         for p in policies:
-            out[m].setdefault(p, [])
-    first = min(len(out[m][p]) for m in MODES for p in policies)
+            out.setdefault(m, {}).setdefault(p, [])
+    first = min(len(out[m][p]) for m in modes for p in policies)
     try:
         for i in range(first, n):
             share, whole, tokens, info = slices[i]
-            for mode, (table, rate) in tables_of(share, whole, tokens).items():
+            for mode, (table, rate) in tables_of(share, whole, tokens, modes).items():
                 for p in (p for p in policies if len(out[mode][p]) == i):
                     r = run_one(env, actor if p == "MAPPO" else p, table, POWER_MODES["power-saving"],
                                 tokens_per_s=rate, horizon=sl.span, seed=i, waits=True)
@@ -78,14 +94,16 @@ def run_cell(load, n, seed, done=None, with_mappo=True):
 def summary(results):
     rng = np.random.default_rng(0)
     for key in sorted(results):
-        for mode in MODES:
+        for mode in results[key]:
             cell = results[key][mode]
             print(f"\nload {key} | {mode}: {len(next(iter(cell.values())))} slices")
             table_of(cell, COLUMNS, rng)
+        if not {"share", "no-share"} <= set(results[key]):
+            continue
         print(f"\n  load {key}: share - no-share, same policy, paired over slices")
         for p in results[key]["share"]:
             parts = []
-            for metric in ("score", "wait_inference", "tokens_per_min", "energy_kwh"):
+            for metric in ("score", "wait_inference", "tokens_per_min", "energy_kwh", "sla_violation", "esv"):
                 a = [x[metric] for x in results[key]["share"][p]]
                 b = [x[metric] for x in results[key]["no-share"][p]]
                 r = paired(a, b, rng)
@@ -108,15 +126,18 @@ def main(argv=None):
     p.add_argument("--out", default="runs/sharing.json")
     p.add_argument("--no-mappo", action="store_true")
     p.add_argument("--summary", action="store_true")
+    p.add_argument("--modes", nargs="*", default=list(MODES), help="no-share, share, share+N%%")
+    p.add_argument("--policies", nargs="*", default=list(BASELINES), help="heuristics to run")
     args = p.parse_args(argv)
     results = load_results(args.out)
     if not args.summary:
         for load in args.loads:
             key = str(load)
-            need = [*BASELINES, *([] if args.no_mappo else ["MAPPO"])]
-            have = min(len(results[key][m].get(p, [])) for m in MODES for p in need) if key in results else 0
+            need = [*args.policies, *([] if args.no_mappo else ["MAPPO"])]
+            have = min(len(results.get(key, {}).get(m, {}).get(p, [])) for m in args.modes for p in need)
             if have < args.slices:
-                results[key] = run_cell(load, args.slices, args.seed, results.get(key), not args.no_mappo)
+                results[key] = run_cell(load, args.slices, args.seed, results.get(key), not args.no_mappo,
+                                        args.modes, args.policies)
                 save_results(args.out, results)
     summary(results)
     return 0

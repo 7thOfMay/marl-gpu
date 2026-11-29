@@ -1,5 +1,5 @@
-"""Tests of the pieces added after the advisor's feedback that need no JVM: fastsim's placement,
-the model survey, the GPU-sharing workload and the metrics."""
+"""Tests of the pieces added after the advisor's feedback: the model survey, the GPU-sharing
+workload, the metrics, CPU/RAM limits in CloudSim and the energy-aware baselines."""
 
 from pathlib import Path
 
@@ -7,61 +7,7 @@ import numpy as np
 import pytest
 
 from cloudsim_gym.traces import models
-from fastsim.sim import ACK, COPY, Cluster, JobPool, heuristic_scorer, run_centralized, run_stream
-
-
-def test_first_fit_on_pgpus_and_release():
-    c = Cluster(2, pgpus=4, cpu_seconds=1)
-    assert c.place(0, gpus=2, sms=3, t=0.0, duration=100)       # 3+3 SMs on pGPU 0
-    assert c.free[0].tolist() == [4, 10, 10, 10]
-    assert c.place(0, gpus=1, sms=5, t=0.0, duration=10)        # pGPU 0 has 4 left: goes to pGPU 1
-    assert c.free[0].tolist() == [4, 5, 10, 10]
-    assert not c.place(0, gpus=4, sms=10, t=0.0, duration=10)   # only 2 idle pGPUs: refused, unchanged
-    assert c.free[0].tolist() == [4, 5, 10, 10]
-    assert c.cores[0] == 12
-    c.release(0.0 + ACK + 1 + COPY + 10 + COPY)                 # the 10 s job ends
-    assert c.free[0].tolist() == [4, 10, 10, 10] and c.cores[0] == 8
-
-
-def test_place_many_matches_place_one_by_one():
-    rng = np.random.default_rng(0)
-    a, b = Cluster(50, 8), Cluster(50, 8)
-    for _ in range(20):
-        hosts = rng.choice(50, 20, replace=False)
-        gpus, sms = rng.choice([1, 2, 4], 20), rng.choice([1, 3, 5, 10], 20)
-        ok = a.place_many(hosts, gpus, sms, 0.0, np.full(20, 50.0))
-        ok1 = [b.place(int(h), int(g), int(s), 0.0, 50.0) for h, g, s in zip(hosts, gpus, sms)]
-        assert ok.tolist() == ok1
-    assert np.array_equal(a.free, b.free) and np.array_equal(a.cores, b.cores)
-
-
-def test_core_limit_20_vgpus_per_host():
-    c = Cluster(1, pgpus=8)
-    assert all(c.place(0, 1, 1, 0.0, 10) for _ in range(20))
-    assert not c.place(0, 1, 1, 0.0, 10)                        # 80 cores / 4 per vGPU
-
-
-def test_centralized_waits_follow_the_window_grid():
-    jobs = np.array([[0.0, 4, 10, 16384, 100, 1], [5.0, 4, 10, 16384, 100, 1], [6.0, 4, 10, 16384, 100, 1]])
-    wait, host = run_centralized(Cluster(1, pgpus=8, window=60), jobs)
-    # first window after t=0 is 60; two jobs fit at once, the third waits for a release at 60+101.14
-    assert wait[:2].tolist() == pytest.approx([60.01, 55.01])
-    assert wait[2] == pytest.approx(180 + ACK - 6.0)
-
-
-def test_stream_conserves_jobs_and_capacity():
-    rng = np.random.default_rng(1)
-    pool = JobPool(rng.choice([1, 1, 2, 8], 200), rng.choice([2, 5, 10], 200), rng.uniform(30, 3000, 200),
-                   rng.choice([0.5, 1, 2], 200))
-    for kind, d in (("random", 1), ("spread", 4), ("pack", 4)):
-        c = Cluster(200, 8, seed=0)
-        r = run_stream(c, pool, 1.1, 30, heuristic_scorer(kind), d=d, warm=0.9, seed=2)
-        assert r["arrived"] == r["placed"] + r["still_waiting"]
-        assert (c.free >= 0).all() and (c.free <= 10).all() and (c.cores <= 80).all()
-        # the free SMs are exactly what the running jobs leave
-        used = np.zeros_like(c.free, dtype=np.int64)
-        np.add.at(used, (c.r_host, c.r_pgpu), c.r_sms)
-        assert np.array_equal(used + c.free, np.full_like(used, 10))
+ACK = 0.01  # CloudSim starts a job 0.01 s after its window
 
 
 def test_survey_precision_and_serving_profile():
@@ -96,7 +42,7 @@ def test_metrics_tokens_and_energy():
     table = np.array([[0, 1, 5, 8192, 100, 2], [0, 1, 10, 16384, 100, 1]], float)
     stats = {"weighted_score": 1, "avg_wait": 1, "makespan": 3600, "avg_gpu_util": 0.5, "rejected": 0,
              "energy_j": 3.6e6, "energy_cpu_j": 1.8e6, "energy_gpu_j": 1.8e6, "starts": [10, 20],
-             "finishes": [110, 120]}
+             "finishes": [110, 120], "waits": [10, 20]}
     out = metrics(stats, table, tokens_per_s=[50, 0], horizon=60)
     assert out["tokens_m"] == pytest.approx(50 * 100 / 1e6)
     assert out["tokens_per_min"] == pytest.approx(50 * 50)           # served from 10 s to the 60 s horizon
@@ -105,7 +51,7 @@ def test_metrics_tokens_and_energy():
 
 
 @pytest.mark.parametrize("cores,ram_mb", [(40, 1000), (8, 300 * 1024)])
-def test_cpu_and_ram_bind_in_cloudsim_and_fastsim(cores, ram_mb):
+def test_cpu_and_ram_bind_in_cloudsim(cores, ram_mb):
     """One host with 4 free pGPUs and three 1-GPU jobs of 2 SMs: GPU-wise all fit at once, but with
     40 cores each (80 per host) or 300 GB each (512 GB per host) the CPU or RAM lets only 2 or 1 run.
     Hand-computed waits: arrival 0.5, first window 10, start +0.01, occupancy duration + 1.13 s."""
@@ -128,6 +74,36 @@ def test_cpu_and_ram_bind_in_cloudsim_and_fastsim(cores, ram_mb):
     after_first = 120 + ACK - 0.5          # released at 10.01 + 101.13 = 111.14 -> window 120
     expect = [9.51, 9.51, after_first] if cores == 40 else [9.51, after_first, 230 + ACK - 0.5]
     assert waits.tolist() == pytest.approx(expect, abs=1e-3)
-    fs, _ = run_centralized(Cluster(1, pgpus=4, window=10, queue_size=4), table, "fifo", "bestfit",
-                            tracker="aggregate")
-    assert fs.tolist() == pytest.approx(expect, abs=1e-3)
+
+
+def test_pabfd_wakes_least_hardware():
+    """By hand: host 0 is empty, host 1 has a pGPU half used (7.5 free SMs-worth, 7 idle pGPUs),
+    host 2 has 6 idle pGPUs and no partly used one. The whole-GPU job (largest, placed first) wakes
+    one pGPU on host 1 or 2 (12.5 W) rather than host 0 too (118 + 12.5 W); BestFit picks host 2.
+    The 0.3-GPU job then fits in host 1's half-used pGPU and wakes nothing."""
+    from types import SimpleNamespace
+
+    from cloudsim_gym.baselines import PABFD
+
+    p, H = 8, 3
+    queue = np.zeros((2, 7), np.float32)
+    queue[0, :5] = [1, 1 / p, 0.3, 0.3, 100]      # shared job: 1 vGPU of 0.3
+    queue[1, :5] = [1, 1 / p, 1.0, 1.0, 100]      # whole-GPU job
+    hosts = np.array([[1, 1, 1, 1], [7.5 / p, 7.5 / p, 7 / p, 0.9], [6 / p, 6 / p, 6 / p, 0.8]], np.float32)
+    obs = {"queue": queue, "mask": np.ones((2, H)), "hosts": hosts, "host_ram": np.ones(H, np.float32),
+           "demand": np.zeros((2, 2), np.float32)}
+    env = SimpleNamespace(queue_size=2, defer_action=H, pgpus_per_host=p)
+    assert list(PABFD(env)(obs)) == [1, 2]
+
+
+def test_sla_and_esv_by_hand():
+    """Waits 100 s (run 50 s: within the 120 s floor), 200 s (run 1000 s: within its run time),
+    300 s (run 100 s: violated) and a rejected job: 2 of 4 violate; ESV = 10 kWh x 0.5."""
+    from experiments.common import metrics
+
+    table = np.array([[0, 1, 10, 16384, d, 1, 4, 16384] for d in (50, 1000, 100, 100)], float)
+    stats = {"starts": [100, 200, 300, -1], "finishes": [150, 1200, 400, -1], "waits": [100, 200, 300, 9e9],
+             "weighted_score": 0, "avg_wait": 0, "makespan": 0, "avg_gpu_util": 0, "rejected": 1,
+             "energy_j": 10 * 3.6e6, "energy_cpu_j": 0, "energy_gpu_j": 0}
+    m = metrics(stats, table)
+    assert m["sla_violation"] == 0.5 and abs(m["esv"] - 5.0) < 1e-9

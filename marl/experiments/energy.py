@@ -27,7 +27,7 @@ import numpy as np
 from experiments.common import (BASELINES, CARDS, CHECKPOINTS, HOSTS, POWER_MODES, load_actor, load_results,
                                 make_env, paired, run_one, save_results, table_of)
 
-COLUMNS = ("score", "energy_kwh", "energy_gpu_kwh", "kwh_per_gpu_h", "avg_gpu_util", "makespan_h")
+COLUMNS = ("score", "energy_kwh", "sla_violation", "esv", "energy_gpu_kwh", "kwh_per_gpu_h", "avg_gpu_util", "makespan_h")
 
 
 def run_cell(workload, load, mode, n, seed, done=None):
@@ -58,10 +58,10 @@ def summary(results):
         print(f"\n{key}: {len(next(iter(cell.values())))} slices")
         table_of(cell, COLUMNS, rng)
         ref = "WSJF-BestFit"
-        for other in ("MAPPO", "BestFit", "WorstFit"):
+        for other in ("MAPPO", "PABFD", "BestFit", "WorstFit"):
             if other not in cell:
                 continue
-            for metric in ("score", "energy_kwh"):
+            for metric in ("score", "energy_kwh", "sla_violation", "esv"):
                 r = paired([x[metric] for x in cell[other]], [x[metric] for x in cell[ref]], rng)
                 print(f"    {other:8s} - {ref} {metric:11s}: {r['diff']:+9.3f} [{r['lo']:+9.3f}, {r['hi']:+9.3f}] "
                       f"lower on {r['wins']:.0%}, p = {r['p']:.2g}")

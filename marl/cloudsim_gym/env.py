@@ -92,6 +92,7 @@ class CloudSimGpuEnv(gym.Env):
         java_opts: tuple[str, ...] = ("-Xmx512m", "-XX:+UseSerialGC"),
         wait_weight: float = 1.0,
         util_weight: float = 0.0,
+        energy_weight: float = 0.0,
         reject_penalty: float = 10.0,
         invalid_penalty: float = 0.0,
         priority_weighted: bool = True,
@@ -105,7 +106,8 @@ class CloudSimGpuEnv(gym.Env):
                 table gets 4 cores and 16 GB per GPU, an (N, 5) one also priority 1.
         port:   connect to a running GymServer instead of launching a JVM.
         reward: per step, -wait_weight * (job-seconds waited) / (window * queueSize)
-                + util_weight * (pGPU-seconds used) / window - penalties; summed over an
+                + util_weight * (pGPU-seconds used) / window
+                - energy_weight * (energy used, J) / (window * numHosts * 1 kW) - penalties; summed over an
                 episode, the first term is -(total waiting time), up to a constant. With
                 priority_weighted, each job's waiting time is weighted by its priority.
         """
@@ -137,6 +139,7 @@ class CloudSimGpuEnv(gym.Env):
 
         self.wait_weight = wait_weight
         self.util_weight = util_weight
+        self.energy_weight = energy_weight
         self.reject_penalty = reject_penalty
         self.invalid_penalty = invalid_penalty
         self.wait_key = "weighted_wait_integral" if priority_weighted else "wait_integral"
@@ -196,9 +199,10 @@ class CloudSimGpuEnv(gym.Env):
     def _reward(self, prev: dict, cur: dict) -> float:
         wait = (cur[self.wait_key] - prev[self.wait_key]) / (self.window * self.queue_size)
         util = (cur["util_integral"] - prev["util_integral"]) / self.window
+        power = (cur["energy"] - prev["energy"]) / (self.window * self.num_hosts * 1000.0)  # kW per host
         rejected = cur["rejected"] - prev["rejected"]
         invalid = cur["invalid_actions"] - prev["invalid_actions"]
-        return float(-self.wait_weight * wait + self.util_weight * util
+        return float(-self.wait_weight * wait + self.util_weight * util - self.energy_weight * power
                      - self.reject_penalty * rejected - self.invalid_penalty * invalid)
 
     def _decode(self, raw: bytes):
