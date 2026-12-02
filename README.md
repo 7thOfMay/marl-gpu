@@ -125,6 +125,7 @@ marl/
   experiments/burst.py            arrival bursts (x2, x4, x8 in one hour) on the mixed test slices
   experiments/multi_objective.py  reward weights for waiting time, utilization and energy (--wait/util/energy-weight)
   experiments/power_of_d.py       decentralized power-of-d placement on CloudSim, one agent per server, N = 4 ... 256
+  experiments/temporal.py         time scale: window length W = 10 ... 120 s, 4 h against 24 h slices
   tests/                          the tier-0 cases as pytest tests
 ```
 
@@ -344,6 +345,7 @@ The advisor asked for energy as a criterion, GPU sharing (the leftover capacity 
 - **Multi-objective reward** (`experiments.multi_objective`, mixed, load 1.3, idle hosts off, 15 slices): actors trained with reward weights (wait, util, energy) = (1, 0, 0), (1, 1, 1) and (1, 0, 3) do not differ significantly in waiting time, energy or SLA violations; all six policies use 135.5-137.3 kWh, since with a linear power model a placement can only save the idle power of hosts kept on. WSJF-BestFit stays ahead on wait, energy and SLA (p < 0.001 against MAPPO-wait).
 
 - **Power-of-d** (`experiments.power_of_d`, CloudSim, one agent per server, N = 4 ... 256, 5 slices each): every job asks 4 random servers that score it from their own state and a mean-field summary; no agent sees the whole cluster. The decentralized scorers always wait longer than the central WSJF-BestFit, and the gap grows with N (best scorer 1.07-1.19x for N <= 16, 1.4-1.7x for N = 32-256). Asking 4 servers always beats asking one at random; among the 4-choice scorers the differences are not significant with 5 slices. At N = 256 every policy waits 3-4x longer, the 64-slot window becoming the bottleneck.
+- **Window and horizon** (`experiments.temporal`, mixed slices, load 1.3, 15 slices per cell): a shorter window lowers the waits of both heuristics (60 s -> 10 s: WSJF-BestFit -9%, BestFit -10%, p <= 0.015; MAPPO -6%, not significant), while 120 s costs +21% to +47%. On 24 h slices the backlog grows all day; WSJF-BestFit copes best and MAPPO, trained on 4 h slices at W = 60 s, waits 86% longer.
 
 - **Bursts** (`experiments.burst`, after Fang and Gao 2025): squeezing the second hour of the mixed test slices (load 1.0, 20 slices) into 60/f minutes raises every policy's wait; at x8, WSJF-BestFit +39%, BestFit +34%, MAPPO +19%. MAPPO stays behind WSJF-BestFit at every level (+55 s to +39 s, p < 0.001).
 
