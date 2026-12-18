@@ -114,7 +114,17 @@ class ActorScorer:
             return a.pair(torch.cat([ej, eh, ec], dim=-1)).squeeze(-1).numpy()
 
 
-def policies():
+def policies(ds=None):
+    """The report's scorers (d = 4), or with ds the d-sensitivity set: spread-d, pack-d, IPPO-d for each d."""
+    if ds:
+        out = {}
+        ippo = load_actor(ACTORS["IPPO-4"])
+        for d in ds:
+            out[f"spread-{d}"] = (heuristic_scorer("spread"), d)
+            out[f"pack-{d}"] = (heuristic_scorer("pack"), d)
+            if ippo is not None:
+                out[f"IPPO-{d}"] = (ActorScorer(ippo), d)
+        return out
     out = {"random-1": (heuristic_scorer("random"), 1), "spread-4": (heuristic_scorer("spread"), 4),
            "pack-4": (heuristic_scorer("pack"), 4)}
     for name, path in ACTORS.items():
@@ -137,7 +147,7 @@ def run_episode(env, policy, table):
     return out
 
 
-def run_size(n_agents, slices, load, seed, done=None, save=None):
+def run_size(n_agents, slices, load, seed, done=None, save=None, ds=None):
     from cloudsim_gym import CloudSimGpuEnv
     from cloudsim_gym.baselines import WSJFBestFit
     from cloudsim_gym.traces.openb import SharingSlices
@@ -145,7 +155,7 @@ def run_size(n_agents, slices, load, seed, done=None, save=None):
     config = env_config(n_agents, CARDS, queueSize=QUEUE, **POWER_MODES["power-saving"])
     env = CloudSimGpuEnv(config=config, java_opts=("-Xmx768m", "-XX:+UseSerialGC"))
     tables = SharingSlices(n_agents * CARDS * 4, gpus_per_host=CARDS * 4).fixed(slices, load, seed)
-    scorers = policies()
+    scorers = policies(ds)
     names = ["WSJF-BestFit (central)"] + list(scorers)
     out = done or {name: [] for name in names}
     try:
@@ -189,6 +199,8 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=12345)
     p.add_argument("--out", default="runs/power_of_d.json")
     p.add_argument("--summary", action="store_true")
+    p.add_argument("--d", nargs="*", type=int, default=None,
+                   help="d-sensitivity: run spread-d, pack-d and IPPO-d for these d (use another --out)")
     args = p.parse_args(argv)
     results = load_results(args.out)
     if not args.summary:
@@ -198,7 +210,7 @@ def main(argv=None):
                 results[key] = cell
                 save_results(args.out, results)
 
-            results[key] = run_size(n, args.slices, args.load, args.seed, results.get(key), save)
+            results[key] = run_size(n, args.slices, args.load, args.seed, results.get(key), save, args.d)
             save_results(args.out, results)
     summary(results)
     return 0

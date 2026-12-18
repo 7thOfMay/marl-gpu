@@ -33,12 +33,14 @@ from experiments.common import CARDS, load_actor, load_results, make_env, paired
 
 AGENTS = {"MAPPO-group": ("runs/ftbc_mixed/best.pt", 4), "MAPPO-server": ("runs/server_mappo/best.pt", 1),
           "IPPO-server": ("runs/server_ippo/best.pt", 1), "IPPO-multi": ("runs/server_ippo_multi/best.pt", 1),
+          "IPPO-multi-s1": ("runs/server_ippo_multi_s1/best.pt", 1),
+          "IPPO-multi-s2": ("runs/server_ippo_multi_s2/best.pt", 1),
           "IPPO-greedy": ("runs/server_ippo/best.pt", 1, True)}
 HEURISTICS = ("WSJF-BestFit", "SJF-BestFit", "BestFit", "WorstFit")
 COLUMNS = ("score", "wait_high_proxy", "energy_kwh", "avg_gpu_util", "makespan_h")
 
 
-def run_cell(hosts, load, n, seed, done=None):
+def run_cell(hosts, load, n, seed, done=None, save=None):
     from mappo.workload import make_slices
 
     envs = {4: make_env(hosts=hosts, hosts_per_agent=4), 1: make_env(hosts=hosts, hosts_per_agent=1)}
@@ -58,6 +60,8 @@ def run_cell(hosts, load, n, seed, done=None):
                 out[name].append(run_one(envs[hpa], actor, table, seed=i, greedy=bool(greedy and greedy[0])))
             for p in names:
                 out[p][i]["wait_high_proxy"] = out[p][-1]["avg_wait"]
+            if save:
+                save(out)
             print(f"  {hosts} hosts: {i + 1}/{n} ({len(table)} jobs)", flush=True)
     finally:
         for e in envs.values():
@@ -74,7 +78,7 @@ def summary(results):
         for name in AGENTS:
             if name not in cell:
                 continue
-            for ref in ("WSJF-BestFit", "BestFit", "MAPPO-group", *(["IPPO-server"] if name in ("IPPO-multi", "IPPO-greedy") else [])):
+            for ref in ("WSJF-BestFit", "BestFit", "MAPPO-group", *(["IPPO-server"] if name.startswith("IPPO-multi") or name == "IPPO-greedy" else [])):
                 if ref == name or ref not in cell:
                     continue
                 r = paired([x["score"] for x in cell[name]], [x["score"] for x in cell[ref]], rng)
@@ -97,7 +101,11 @@ def main(argv=None):
             key = f"{hosts}@{args.load}"
             have = min(len(results[key].get(p, [])) for p in [*HEURISTICS, *AGENTS]) if key in results else 0
             if have < args.slices:
-                results[key] = run_cell(hosts, args.load, args.slices, args.seed, results.get(key))
+                def save(cell, key=key):
+                    results[key] = cell
+                    save_results(args.out, results)
+
+                results[key] = run_cell(hosts, args.load, args.slices, args.seed, results.get(key), save)
                 save_results(args.out, results)
     summary(results)
     return 0
