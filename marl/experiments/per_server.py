@@ -10,6 +10,7 @@ Agents, all with the same shared, size-independent actor (mappo.model.Actor):
                    the checkpoint chosen on all three validation sizes
     IPPO-greedy    IPPO-server taking the most likely decision instead of sampling the auction: tests
                    whether the sampling noise, which grows with the number of bidders, explains the gap
+    MAPPO-N1       MAPPO-group's actor run as a single agent for the whole cluster (N = 1)
 At execution every agent sees only its host(s), the shared queue and that
 context, scores its own hosts for each queued job, and the auction coordinator
 draws one decision per job from the agents' bids (cloudsim_gym.marl_env).
@@ -35,7 +36,8 @@ AGENTS = {"MAPPO-group": ("runs/ftbc_mixed/best.pt", 4), "MAPPO-server": ("runs/
           "IPPO-server": ("runs/server_ippo/best.pt", 1), "IPPO-multi": ("runs/server_ippo_multi/best.pt", 1),
           "IPPO-multi-s1": ("runs/server_ippo_multi_s1/best.pt", 1),
           "IPPO-multi-s2": ("runs/server_ippo_multi_s2/best.pt", 1),
-          "IPPO-greedy": ("runs/server_ippo/best.pt", 1, True)}
+          "IPPO-greedy": ("runs/server_ippo/best.pt", 1, True),
+          "MAPPO-N1": ("runs/ftbc_mixed/best.pt", 0)}  # hosts_per_agent 0: one agent for the whole cluster
 HEURISTICS = ("WSJF-BestFit", "SJF-BestFit", "BestFit", "WorstFit")
 COLUMNS = ("score", "wait_high_proxy", "energy_kwh", "avg_gpu_util", "makespan_h")
 
@@ -43,7 +45,8 @@ COLUMNS = ("score", "wait_high_proxy", "energy_kwh", "avg_gpu_util", "makespan_h
 def run_cell(hosts, load, n, seed, done=None, save=None):
     from mappo.workload import make_slices
 
-    envs = {4: make_env(hosts=hosts, hosts_per_agent=4), 1: make_env(hosts=hosts, hosts_per_agent=1)}
+    envs = {hpa: make_env(hosts=hosts, hosts_per_agent=hpa or hosts)
+            for hpa in sorted({4} | {spec[1] for spec in AGENTS.values()})}
     actors = {name: (load_actor(spec[0]), *spec[1:]) for name, spec in AGENTS.items()}
     actors = {k: v for k, v in actors.items() if v[0] is not None}
     names = list(HEURISTICS) + list(actors)
